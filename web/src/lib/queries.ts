@@ -18,6 +18,25 @@ export const useRuns = (poll = false) =>
   useQuery({ queryKey: ['runs'], queryFn: api.runs, refetchInterval: (q) => (poll || q.state.data?.some((r) => r.state === 'running') ? 2000 : false) });
 export const useRun = (id: number) =>
   useQuery({ queryKey: ['run', id], queryFn: () => api.run(id), refetchInterval: (q) => (q.state.data?.active || q.state.data?.state === 'running' ? 2000 : false) });
+export const useFavorites = () => useQuery({ queryKey: ['favorites'], queryFn: api.favorites });
+export const useSystems = () => useQuery({ queryKey: ['systems'], queryFn: api.systems });
+export const useInsights = (snapshotId: number) =>
+  useQuery({ queryKey: ['insights', snapshotId], queryFn: () => api.insights(snapshotId), refetchInterval: (q) => (q.state.data?.job.active ? 2000 : false) });
+
+/** Избранное: переключение сразу в интерфейсе, сервер подтверждает. */
+export function useToggleFavorite() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ key, on }: { key: string; on: boolean }) => api.setFavorite(key, on),
+    onMutate: ({ key, on }) => {
+      const before = client.getQueryData<string[]>(['favorites']) ?? [];
+      client.setQueryData(['favorites'], on ? [...before.filter((k) => k !== key), key] : before.filter((k) => k !== key));
+      return { before };
+    },
+    onError: (_e, _v, ctx) => { if (ctx) client.setQueryData(['favorites'], ctx.before); },
+    onSuccess: (list) => { client.setQueryData(['favorites'], list); },
+  });
+}
 
 /** После смены подключения сбрасываем всё, что зависит от него. */
 export function useStatusMutation<A>(fn: (arg: A) => Promise<unknown>) {

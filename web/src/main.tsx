@@ -1,4 +1,5 @@
 import '@fontsource-variable/manrope/wght.css';
+import '@fontsource-variable/literata/opsz.css';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';

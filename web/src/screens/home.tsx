@@ -1,11 +1,12 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
-import { ArrowRight, RefreshIcon } from '../icons';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowRight, ChevronDown, PencilIcon, RefreshIcon, SearchIcon } from '../icons';
 import { api, errorText, type Release } from '../lib/api';
-import { useReleases, useStatus } from '../lib/queries';
-import { href, navigate } from '../lib/router';
+import { useReleases, useStatus, useSystems } from '../lib/queries';
+import { href, navigate, useParams } from '../lib/router';
+import { systemOf } from '../lib/text';
 import { formatWhen, percent } from '../lib/tasks';
-import { Button, Card, Empty, Loaded, Notice, PageHeader, Progress } from '../ui';
+import { Button, Card, cx, Empty, Loaded, Notice, PageHeader, Progress } from '../ui';
 import { CookieCard } from './connection';
 
 function LoadForm({ demoRelease, disabled }: { demoRelease: string | null; disabled: boolean }) {
@@ -67,6 +68,112 @@ function ReleaseCard({ release }: { release: Release }) {
   );
 }
 
+function SystemName({ code, name }: { code: string; name?: string }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(name ?? '');
+  const client = useQueryClient();
+  const save = useMutation({
+    mutationFn: () => api.setSystem(code, value),
+    onSuccess: (data) => { client.setQueryData(['systems'], data); setEditing(false); },
+  });
+  useEffect(() => { setValue(name ?? ''); }, [name]);
+  if (editing) {
+    return (
+      <form className="flex flex-1 items-center gap-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+        <input className="field !min-h-9 max-w-xs !py-1.5" autoFocus value={value} onChange={(e) => setValue(e.target.value)}
+          placeholder="Название АС или ФП" aria-label={`Название системы ${code}`} maxLength={120}
+          onKeyDown={(e) => { if (e.key === 'Escape') setEditing(false); }} />
+        <Button type="submit" className="!min-h-9" busy={save.isPending}>Сохранить</Button>
+        <Button kind="ghost" className="!min-h-9" onClick={() => setEditing(false)}>Отмена</Button>
+      </form>
+    );
+  }
+  return (
+    <button type="button" onClick={() => setEditing(true)} className="group inline-flex min-w-0 items-center gap-2 text-left">
+      <span className={cx('truncate', name ? 'text-text' : 'text-muted')}>{name || 'Назвать систему'}</span>
+      <PencilIcon className="shrink-0 text-muted opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" />
+    </button>
+  );
+}
+
+/** Релизы одной АС/ФП: код системы — часть ключа релиза до номера (UVZ-12345 → UVZ). */
+function SystemSection({ code, name, releases, open, onToggle }: { code: string; name?: string; releases: Release[]; open: boolean; onToggle: () => void }) {
+  const tasks = releases.reduce((n, r) => n + r.snapshots[0]!.total, 0);
+  return (
+    <section id={`system-${code}`} className="scroll-mt-6">
+      <h2 className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 px-1">
+        <button type="button" onClick={onToggle} aria-expanded={open} aria-label={`${open ? 'Свернуть' : 'Развернуть'} ${code}`}
+          className="flex items-center gap-2 rounded-lg font-mono text-lg font-semibold">
+          <ChevronDown className={cx('text-muted transition-transform', !open && '-rotate-90')} />{code}
+        </button>
+        <span className="flex min-w-0 flex-1 items-center gap-3 font-medium"><SystemName code={code} name={name} /></span>
+        <span className="text-[13px] text-muted">релизов {releases.length} · задач {tasks}</span>
+      </h2>
+      {open && (
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+          {releases.map((r) => <ReleaseCard key={r.release} release={r} />)}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Releases({ list }: { list: Release[] }) {
+  const systems = useSystems().data ?? {};
+  const { params, set } = useParams();
+  const [query, setQuery] = useState('');
+  const [closed, setClosed] = useState<Set<string>>(new Set());
+  const focus = params.get('system');
+  const groups = useMemo(() => {
+    const q = query.trim().toLocaleLowerCase('ru');
+    const map = new Map<string, Release[]>();
+    for (const r of list) {
+      const code = systemOf(r.release);
+      if (q && !`${r.release} ${systems[code] ?? ''}`.toLocaleLowerCase('ru').includes(q)) continue;
+      map.set(code, [...(map.get(code) ?? []), r]);
+    }
+    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0], 'ru'))
+      .map(([code, rs]) => [code, rs.sort((x, y) => y.release.localeCompare(x.release, 'ru', { numeric: true }))] as const);
+  }, [list, query, systems]);
+  useEffect(() => {
+    if (focus) document.getElementById(`system-${focus}`)?.scrollIntoView({ block: 'start' });
+  }, [focus]);
+  const toggle = (code: string) => setClosed((s) => {
+    const next = new Set(s);
+    if (next.has(code)) next.delete(code); else next.add(code);
+    return next;
+  });
+  return (
+    <>
+      <div className="mt-8 mb-4 flex flex-wrap items-center gap-3 px-1">
+        <h2 className="font-medium">Сохранённые <span className="text-[13px] font-normal text-muted">{list.length}</span></h2>
+        <label className="relative ml-auto w-full sm:w-72">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-muted" />
+          <input className="field !min-h-10 !bg-card !py-2 !pl-10" type="search" placeholder="Релиз или система" aria-label="Поиск релиза"
+            value={query} onChange={(e) => setQuery(e.target.value)} />
+        </label>
+      </div>
+      {groups.length > 1 && (
+        <nav aria-label="Системы" className="-mx-4 mb-6 flex gap-2 overflow-x-auto px-4 no-bar sm:mx-0 sm:flex-wrap sm:px-0">
+          {groups.map(([code, rs]) => (
+            <a key={code} href={href('/', { system: code })} onClick={(e) => { e.preventDefault(); set({ system: code }); document.getElementById(`system-${code}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}
+              className={cx('inline-flex min-h-9 shrink-0 items-center gap-2 rounded-[14px] px-3.5 text-sm font-medium', focus === code ? 'bg-accent text-ink' : 'bg-card text-tab hover:text-text')}>
+              <span className="font-mono">{code}</span>
+              {systems[code] && <span className={focus === code ? 'text-ink/70' : 'text-muted'}>{systems[code]}</span>}
+              <span className={cx('text-[13px]', focus === code ? 'text-ink/70' : 'text-muted')}>{rs.length}</span>
+            </a>
+          ))}
+        </nav>
+      )}
+      {groups.length ? (
+        <div className="space-y-8">
+          {groups.map(([code, rs]) => <SystemSection key={code} code={code} name={systems[code]} releases={rs} open={!closed.has(code)} onToggle={() => toggle(code)} />)}
+        </div>
+      ) : <Empty title="Не найдено" text="Измени запрос." />}
+    </>
+  );
+}
+
 export function HomeScreen() {
   const status = useStatus();
   const releases = useReleases();
@@ -74,18 +181,14 @@ export function HomeScreen() {
   const needsCookie = s?.mode === 'live' && !s.tracker.hasCookie;
   return (
     <>
-      <PageHeader title="Релизы" sub={s?.mode === 'demo' ? 'Деморежим: вымышленный релиз DEMO-42 с двумя снимками' : s?.tracker.origin} />
+      <PageHeader title="Релизы" sub={s?.mode === 'demo' ? 'Деморежим: вымышленные релизы нескольких систем' : s?.tracker.origin} />
       <div className="grid gap-3 xl:grid-cols-2">
         {s && needsCookie && <CookieCard status={s} />}
         {s && <LoadForm demoRelease={s.demoRelease} disabled={needsCookie} />}
       </div>
-      <h2 className="mt-8 mb-3 px-1 font-medium">Сохранённые <span className="text-[13px] font-normal text-muted">{releases.data?.length ?? ''}</span></h2>
       <Loaded query={releases} heights={[180, 180]}>
-        {(list) => list.length ? (
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-            {list.map((r) => <ReleaseCard key={r.release} release={r} />)}
-          </div>
-        ) : <Empty title="Пока пусто" text="Открой релиз по ключу — его снимок сохранится здесь." />}
+        {(list) => list.length ? <Releases list={list} />
+          : <div className="mt-8"><Empty title="Пока пусто" text="Открой релиз по ключу — его снимок сохранится здесь." /></div>}
       </Loaded>
     </>
   );

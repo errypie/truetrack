@@ -1,11 +1,13 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo } from 'react';
 import { BoardIcon, ChartIcon, DiffIcon, ListIcon, RefreshIcon, SparkIcon } from '../icons';
-import { api, errorText, type Snapshot, type Task } from '../lib/api';
-import { useReleases, useSnapshot } from '../lib/queries';
-import { useParams } from '../lib/router';
+import { api, errorText, type Insights, type Snapshot, type Task } from '../lib/api';
+import { useFavorites, useInsights, useReleases, useSnapshot, useSystems } from '../lib/queries';
+import { href, useParams } from '../lib/router';
 import { applyFilters, formatWhen, readFilters, sortByGroup, tasksWord } from '../lib/tasks';
-import { Button, Empty, ErrorCard, Notice, PageHeader, Segmented, Skeleton } from '../ui';
+import { systemOf } from '../lib/text';
+import { CopyCode } from '../parts';
+import { Button, Empty, ErrorCard, Notice, PageHeader, Progress, Segmented, Skeleton } from '../ui';
 import { AnalysisView } from './analysis';
 import { BoardView } from './board';
 import { CompareView } from './compare';
@@ -31,6 +33,8 @@ export function ReleaseScreen({ release }: { release: string }) {
   const snapshotId = requested ?? entry?.snapshots[0]?.id ?? null;
   const snapshot = useSnapshot(snapshotId);
   const view = (VIEWS.some((v) => v.id === params.get('view')) ? params.get('view') : 'overview') as View;
+  const system = systemOf(release);
+  const systemName = useSystems().data?.[system];
   const client = useQueryClient();
   const refresh = useMutation({
     mutationFn: () => api.load(release, true),
@@ -50,8 +54,11 @@ export function ReleaseScreen({ release }: { release: string }) {
   return (
     <>
       <PageHeader
-        title={<span className="font-mono">{release}</span>}
-        sub={snapshot.data ? `${tasksWord(snapshot.data.tasks.length)} · снимок ${formatWhen(snapshot.data.fetchedAt)}${isLatest ? '' : ' (не последний)'}` : ' '}>
+        title={<CopyCode value={release} big className="text-[28px] font-semibold tracking-tight" />}
+        sub={<>
+          <a href={href('/', { system })} className="text-fill hover:text-text">{systemName ? `${systemName} · ${system}` : system}</a>
+          {snapshot.data && ` · ${tasksWord(snapshot.data.tasks.length)} · снимок ${formatWhen(snapshot.data.fetchedAt)}${isLatest ? '' : ' (не последний)'}`}
+        </>}>
         {snapshots.length > 1 && (
           <select className="field !min-h-11 !w-auto !bg-card" aria-label="Снимок" value={snapshotId ?? ''}
             onChange={(e) => set({ s: e.target.value, task: null })}>
@@ -72,14 +79,53 @@ export function ReleaseScreen({ release }: { release: string }) {
   );
 }
 
+/** Задачи снимка с избранным, последней оценкой анализа и саммари историй. */
+function useRichTasks(snapshot: Snapshot): [Task[], Insights | undefined] {
+  const favorites = useFavorites().data;
+  const insights = useInsights(snapshot.id).data;
+  const tasks = useMemo(() => {
+    const fav = new Set(favorites);
+    return snapshot.tasks.map((t) => ({ ...t, favorite: fav.has(t.key), analysis: insights?.analysis[t.key], summary: insights?.summaries[t.key] }));
+  }, [snapshot, favorites, insights]);
+  return [tasks, insights];
+}
+
+function SummaryBar({ snapshot, insights }: { snapshot: Snapshot; insights: Insights | undefined }) {
+  const client = useQueryClient();
+  const refresh = () => { void client.invalidateQueries({ queryKey: ['insights', snapshot.id] }); };
+  const start = useMutation({ mutationFn: () => api.startSummaries(snapshot.id), onSuccess: refresh });
+  const stop = useMutation({ mutationFn: api.stopSummaries, onSuccess: refresh });
+  if (!insights || !insights.stories) return null;
+  const ready = Object.values(insights.summaries).filter((s) => s.current).length;
+  const job = insights.job;
+  const left = insights.stories - ready;
+  return (
+    <div className="mb-4 rounded-card bg-card px-4 py-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <span className="text-sm"><span className="font-medium">Саммари историй</span> <span className="text-muted">{ready} из {insights.stories}</span></span>
+        <span className="min-w-24 flex-1"><Progress part={ready} whole={insights.stories} /></span>
+        {job.active
+          ? <>
+              <span className="text-sm text-muted" role="status">GigaCode: {job.current ?? '…'} · {job.done} из {job.total}</span>
+              <Button kind="danger" className="!min-h-9" onClick={() => stop.mutate()} busy={stop.isPending}>Остановить</Button>
+            </>
+          : left > 0 && <Button kind="plain" className="!min-h-9" onClick={() => start.mutate()} busy={start.isPending}>Собрать · {left}</Button>}
+      </div>
+      {!job.active && job.error && <p className="mt-2 text-sm text-s-review">{job.error}</p>}
+      {(start.error ?? stop.error) && <div className="mt-2"><Notice>{errorText(start.error ?? stop.error)}</Notice></div>}
+    </div>
+  );
+}
+
 function ReleaseBody({ view, snapshot, snapshots }: { view: View; snapshot: Snapshot; snapshots: number[] }) {
   const { params, set } = useParams();
   const filters = readFilters(params);
-  const visible = useMemo(() => applyFilters(snapshot.tasks, filters).sort(sortByGroup),
+  const [tasks, insights] = useRichTasks(snapshot);
+  const visible = useMemo(() => applyFilters(tasks, filters).sort(sortByGroup),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [snapshot, params.toString()]);
+    [tasks, params.toString()]);
   const selectedKey = params.get('task');
-  const selected = selectedKey ? snapshot.tasks.find((t) => t.key === selectedKey) ?? null : null;
+  const selected = selectedKey ? tasks.find((t) => t.key === selectedKey) ?? null : null;
   const open = (task: Task) => set({ task: task.key });
 
   useEffect(() => { if (selectedKey && !selected) set({ task: null }); }, [selectedKey, selected, set]);
@@ -92,13 +138,15 @@ function ReleaseBody({ view, snapshot, snapshots }: { view: View; snapshot: Snap
       {view === 'overview' && <Dashboard snapshot={snapshot} previous={snapshots[snapshots.indexOf(snapshot.id) + 1] ?? null} />}
       {(view === 'list' || view === 'board') && (
         <>
-          <FilterBar tasks={snapshot.tasks} filters={filters} shown={visible.length} />
+          <SummaryBar snapshot={snapshot} insights={insights} />
+          <FilterBar tasks={tasks} filters={filters} shown={visible.length} />
           {view === 'list' ? <ListView tasks={visible} onOpen={open} selected={selectedKey} /> : <BoardView tasks={visible} onOpen={open} selected={selectedKey} />}
         </>
       )}
       {view === 'compare' && <CompareView snapshot={snapshot} snapshots={snapshots} onOpen={open} />}
       {view === 'analysis' && <AnalysisView snapshot={snapshot} visible={visible} filtered={Object.values(filters).some(Boolean)} />}
-      {selected && <TaskPanel task={selected} list={view === 'list' || view === 'board' ? visible : snapshot.tasks} onClose={() => set({ task: null })} onOpen={open} />}
+      {selected && <TaskPanel task={selected} list={view === 'list' || view === 'board' ? visible : tasks} all={tasks} snapshotId={snapshot.id}
+        summarizing={insights?.job.active ? insights.job.current : null} onClose={() => set({ task: null })} onOpen={open} />}
     </>
   );
 }

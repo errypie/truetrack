@@ -13,11 +13,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .analysis import DEFAULT_BASE, SERVICE_RETRY_DELAYS, Analyzer, normalize_base
 from .compare import compare
-from .demo import DEMO_RELEASE, DemoTracker
+from .demo import DEMO_RELEASE, DEMO_RELEASES, DemoTracker
 from .journal import Journal
 from .parsing import KEY, ParseError, load_release
 from .sbertrack import SberTrackClient, TrackerError, Unauthorized, check_ca_file
 from .store import Store
+from .summaries import Summarizer, digest
 
 WEB_DIST = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
 
@@ -46,6 +47,7 @@ class State:
     store: Store
     journal: Journal
     analyzer: Analyzer
+    summarizer: Summarizer
     tracker: SberTrackClient | DemoTracker | None = None
     gigacode_token: str | None = None
     ca_error: str | None = None
@@ -86,6 +88,16 @@ class GigaCodeIn(BaseModel):
     clearToken: bool = False
 
 
+class SummariesIn(BaseModel):
+    snapshotId: int
+    keys: list[str] | None = None
+    force: bool = False
+
+
+class SystemIn(BaseModel):
+    name: str = Field(max_length=120)
+
+
 class RunIn(BaseModel):
     snapshotId: int
     prompt: str
@@ -94,19 +106,23 @@ class RunIn(BaseModel):
 
 def seed_demo(state: State) -> None:
     origin, tenant = state.scope()
-    if state.store.latest_snapshot_id(origin, tenant, DEMO_RELEASE):
-        return
     week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
-    for variant, stamp in ((0, week_ago), (1, None)):
-        state.tracker.variant = variant
-        tasks, stats = load_release(state.tracker.post, DEMO_RELEASE)
-        state.store.add_snapshot(origin, tenant, DEMO_RELEASE, tasks, stats, stamp)
+    for release in reversed(DEMO_RELEASES):  # DEMO-42 последним — он первый в списке
+        if state.store.latest_snapshot_id(origin, tenant, release):
+            continue
+        for variant, stamp in ((0, week_ago), (1, None)):
+            state.tracker.variant = variant
+            tasks, stats = load_release(state.tracker.post, release)
+            state.store.add_snapshot(origin, tenant, release, tasks, stats, stamp)
+    if not state.store.get_setting("systems"):
+        state.store.set_setting("systems", {"UVZ": "Платёжный шлюз", "KALITA": "Кассовое обслуживание"})
 
 
 def create_app(config: Config) -> FastAPI:
     journal = Journal()
     store = Store(config.home / "truetrack.sqlite3")
-    state = State(config, store, journal, Analyzer(store, journal, config.gigacode_transport, config.gigacode_retry_delays))
+    analyzer = Analyzer(store, journal, config.gigacode_transport, config.gigacode_retry_delays)
+    state = State(config, store, journal, analyzer, Summarizer(store, journal, analyzer))
 
     def use_demo() -> None:
         state.tracker = DemoTracker(journal)
@@ -224,8 +240,6 @@ def create_app(config: Config) -> FastAPI:
         release = body.release.strip().upper()
         if not KEY.fullmatch(release):
             raise ApiError(400, "Введи ключ релиза в формате PROJECT-123.")
-        if state.demo and release != DEMO_RELEASE:
-            raise ApiError(400, f"В деморежиме доступен только {DEMO_RELEASE}.")
         with state.lock:
             origin, tenant = state.scope()
             if not body.refresh and (latest := store.latest_snapshot_id(origin, tenant, release)):
@@ -374,6 +388,74 @@ def create_app(config: Config) -> FastAPI:
         order = {k: i for i, k in enumerate(keys or [])}
         answers = sorted(store.answers(run_id), key=lambda a: order.get(a["key"], len(order)))
         return {**found, "answers": [{**a, "title": titles.get(a["key"], "")} for a in answers]}
+
+    # --- избранное, названия систем, саммари историй и оценки по задачам ------------
+    @app.get("/api/favorites")
+    def favorites():
+        return store.favorites(*state.scope())
+
+    @app.put("/api/favorites/{key}")
+    def add_favorite(key: str):
+        if not KEY.fullmatch(key):
+            raise ApiError(400, "Неверный ключ задачи.")
+        store.set_favorite(*state.scope(), key, True)
+        return store.favorites(*state.scope())
+
+    @app.delete("/api/favorites/{key}")
+    def remove_favorite(key: str):
+        store.set_favorite(*state.scope(), key, False)
+        return store.favorites(*state.scope())
+
+    @app.get("/api/systems")
+    def systems():
+        return store.get_setting("systems", {})
+
+    @app.put("/api/systems/{code}")
+    def put_system(code: str, body: SystemIn):
+        code = code.strip().upper()
+        if not code or len(code) > 40:
+            raise ApiError(400, "Неверный код системы.")
+        names = store.get_setting("systems", {})
+        if body.name.strip():
+            names[code] = body.name.strip()
+        else:
+            names.pop(code, None)
+        store.set_setting("systems", names)
+        return names
+
+    @app.get("/api/snapshots/{snapshot_id}/insights")
+    def insights(snapshot_id: int):
+        data = get_snapshot(snapshot_id)
+        origin, tenant = state.scope()
+        job = state.summarizer.status(origin, tenant, data["release"])  # до чтения базы — см. get_run
+        stories = {t["key"]: digest(t) for t in data["tasks"] if t["category"] == "story" and not t["missing"]}
+        summaries = {k: {**v, "current": v["digest"] == stories[k]}
+                     for k, v in store.summaries(origin, tenant, list(stories)).items()}
+        return {"analysis": store.latest_analysis(origin, tenant, data["release"]), "summaries": summaries,
+                "stories": len(stories), "job": job}
+
+    @app.post("/api/summaries")
+    def start_summaries(body: SummariesIn):
+        """Только истории. Без force — те, у которых нет актуального саммари; с force — заново указанные."""
+        data = get_snapshot(body.snapshotId)
+        origin, tenant = state.scope()
+        stories = [t for t in data["tasks"] if t["category"] == "story" and not t["missing"]
+                   and (body.keys is None or t["key"] in body.keys)]
+        if not body.force:
+            known = store.summaries(origin, tenant, [t["key"] for t in stories])
+            stories = [t for t in stories if known.get(t["key"], {}).get("digest") != digest(t)]
+        if not stories:
+            raise ApiError(400, "Саммари по всем историям уже собраны." if body.keys is None else "Это не история.")
+        base = store.get_setting("gigacode_base", DEFAULT_BASE)
+        if not state.summarizer.start(origin, tenant, data["release"], stories, base, state.gigacode_token):
+            raise ApiError(409, "Саммари уже собираются — дождись окончания или останови.")
+        return state.summarizer.status(origin, tenant)
+
+    @app.post("/api/summaries/stop")
+    def stop_summaries():
+        if not state.summarizer.stop():
+            raise ApiError(409, "Саммари сейчас не собираются.")
+        return {"ok": True}
 
     @app.get("/api/journal")
     def journal_events(after: int = 0):

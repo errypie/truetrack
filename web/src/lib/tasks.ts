@@ -22,11 +22,13 @@ export const NO_PRIORITY = 'Без приоритета';
 export const NO_STATUS = 'Без статуса';
 export const assigneeOf = (t: Task) => t.assignee || NO_ASSIGNEE;
 
-export interface Filters { q: string; type: string; group: string; assignee: string; priority: string; status: string }
+export interface Filters { q: string; type: string; group: string; assignee: string; priority: string; status: string; sev: string; fav: string }
+export const FILTER_KEYS = ['q', 'type', 'group', 'assignee', 'priority', 'status', 'sev', 'fav'] as const;
+export const NO_SEVERITY = 'none';
 
 export function readFilters(params: URLSearchParams): Filters {
   const get = (k: string) => params.get(k) ?? '';
-  return { q: get('q'), type: get('type'), group: get('group'), assignee: get('assignee'), priority: get('priority'), status: get('status') };
+  return { q: get('q'), type: get('type'), group: get('group'), assignee: get('assignee'), priority: get('priority'), status: get('status'), sev: get('sev'), fav: get('fav') };
 }
 
 export const hasFilters = (f: Filters) => Object.values(f).some(Boolean);
@@ -39,6 +41,8 @@ export function applyFilters(tasks: Task[], f: Filters): Task[] {
     && (!f.status || (t.status || NO_STATUS) === f.status)
     && (!f.assignee || assigneeOf(t) === f.assignee)
     && (!f.priority || (t.priority || NO_PRIORITY) === f.priority)
+    && (!f.sev || (f.sev === NO_SEVERITY ? !t.analysis : t.analysis?.severity === f.sev))
+    && (!f.fav || !!t.favorite)
     && (!q || `${t.key} ${t.title} ${t.description}`.toLocaleLowerCase('ru').includes(q)));
 }
 

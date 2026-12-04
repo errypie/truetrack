@@ -18,3 +18,15 @@ describe('filters', () => {
     expect([1, 2, 5, 11, 21, 22].map((n) => plural(n, 'задача', 'задачи', 'задач'))).toEqual(['задача', 'задачи', 'задач', 'задач', 'задача', 'задачи']);
   });
 });
+
+describe('insight filters', () => {
+  const tasks = [
+    task({ key: 'A-1', favorite: true, analysis: { severity: 'critical', summary: '', rationale: '', risks: [], recommendations: [], questions: [], runId: 1 } }),
+    task({ key: 'A-2' }),
+  ];
+  it('filters by severity, unanalysed and favorites', () => {
+    expect(applyFilters(tasks, readFilters(new URLSearchParams('sev=critical'))).map((t) => t.key)).toEqual(['A-1']);
+    expect(applyFilters(tasks, readFilters(new URLSearchParams('sev=none'))).map((t) => t.key)).toEqual(['A-2']);
+    expect(applyFilters(tasks, readFilters(new URLSearchParams('fav=1'))).map((t) => t.key)).toEqual(['A-1']);
+  });
+});

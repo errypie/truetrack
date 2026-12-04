@@ -1,7 +1,8 @@
 import { useEffect, type ReactNode } from 'react';
 import { ErrorBoundary } from './error-boundary';
 import { GearIcon, LayersIcon, PulseIcon, SparkIcon } from './icons';
-import { useReleases, useStatus } from './lib/queries';
+import { useReleases, useStatus, useSystems } from './lib/queries';
+import { systemOf } from './lib/text';
 import { href, useRoute } from './lib/router';
 import { HomeScreen } from './screens/home';
 import { JournalScreen } from './screens/journal';
@@ -62,7 +63,10 @@ function Connection() {
 
 function Sidebar({ active }: { active: string }) {
   const releases = useReleases().data ?? [];
+  const systems = useSystems().data ?? {};
   const { path } = useRoute();
+  const grouped = [...releases.reduce((map, r) => map.set(systemOf(r.release), [...(map.get(systemOf(r.release)) ?? []), r]), new Map<string, typeof releases>())]
+    .sort((a, b) => a[0].localeCompare(b[0], 'ru'));
   return (
     <aside className="sticky top-0 hidden h-dvh w-64 shrink-0 flex-col gap-6 border-r border-line px-4 py-6 lg:flex">
       <div className="px-2"><Logo /></div>
@@ -77,22 +81,30 @@ function Sidebar({ active }: { active: string }) {
       </nav>
       {releases.length > 0 && (
         <div className="min-h-0 flex-1 overflow-y-auto thin-bar">
-          <p className="mb-2 px-3 text-xs font-semibold tracking-wide text-muted uppercase">Недавние релизы</p>
-          <ul className="space-y-0.5">
-            {releases.slice(0, 12).map((r) => {
-              const s = r.snapshots[0]!;
-              const current = path[0] === 'r' && path[1] === r.release;
-              return (
-                <li key={r.release}>
-                  <a href={href(`/r/${encodeURIComponent(r.release)}`)} aria-current={current ? 'page' : undefined}
-                    className={cx('flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-sm', current ? 'bg-card text-text' : 'text-fill hover:bg-card')}>
-                    <span className="truncate font-mono text-[13px]">{r.release}</span>
-                    <span className="text-xs text-muted">{s.total}</span>
-                  </a>
-                </li>
-              );
-            })}
-          </ul>
+          <p className="mb-2 px-3 text-xs font-semibold tracking-wide text-muted uppercase">Релизы по системам</p>
+          {grouped.map(([code, list]) => (
+            <div key={code} className="mb-3">
+              <a href={href('/', { system: code })} className="flex items-baseline gap-2 px-3 py-1 text-xs text-muted hover:text-text">
+                <span className="font-mono font-semibold text-fill">{code}</span>
+                {systems[code] && <span className="truncate">{systems[code]}</span>}
+              </a>
+              <ul className="space-y-0.5">
+                {list.slice(0, 6).map((r) => {
+                  const current = path[0] === 'r' && path[1] === r.release;
+                  return (
+                    <li key={r.release}>
+                      <a href={href(`/r/${encodeURIComponent(r.release)}`)} aria-current={current ? 'page' : undefined}
+                        className={cx('flex items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-sm', current ? 'bg-card text-text' : 'text-fill hover:bg-card')}>
+                        <span className="truncate font-mono text-[13px]">{r.release}</span>
+                        <span className="text-xs text-muted">{r.snapshots[0]!.total}</span>
+                      </a>
+                    </li>
+                  );
+                })}
+                {list.length > 6 && <li><a href={href('/', { system: code })} className="block px-3 py-1 text-xs text-muted hover:text-text">ещё {list.length - 6}</a></li>}
+              </ul>
+            </div>
+          ))}
         </div>
       )}
       <div className="mt-auto"><Connection /></div>

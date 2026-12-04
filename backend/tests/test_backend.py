@@ -170,6 +170,11 @@ GOOD = {"severity": "high", "summary": "Риск утечки", "rationale": "О
         "risks": ["утечка"], "recommendations": ["проверить роли"], "questions": ["Кто владелец?"]}
 
 
+def card_key(body):
+    text = body["messages"][1]["content"]
+    return json.loads(text[text.index("{"):text.rindex("}") + 1])["key"]
+
+
 def start(client, keys):
     client.put("/api/gigacode", json={"base": "http://127.0.0.1:8765", "token": "tok"}, headers=H)
     snapshot_id = client.get("/api/releases").json()[0]["snapshots"][0]["id"]
@@ -198,7 +203,7 @@ def test_analysis_run_contract_and_format_retry(tmp_path):
         calls.append(body)
         assert "severity" in body["messages"][0]["content"] and "<<<CARD" in body["messages"][1]["content"]
         # Первый ответ на DEMO-102 — не JSON: TrueTrack должен попросить исправить.
-        if "DEMO-102" in body["messages"][1]["content"] and len(body["messages"]) == 2:
+        if card_key(body) == "DEMO-102" and len(body["messages"]) == 2:
             return completion("Риски: нет")
         return completion(json.dumps(GOOD, ensure_ascii=False))
 
@@ -212,7 +217,7 @@ def test_analysis_run_contract_and_format_retry(tmp_path):
 
 def test_bad_card_does_not_stop_run(tmp_path):
     def handler(request: httpx.Request):
-        if "DEMO-101" in json.loads(request.content)["messages"][1]["content"]:
+        if card_key(json.loads(request.content)) == "DEMO-101":
             return completion("не json")
         return completion(json.dumps(GOOD))
 
@@ -313,3 +318,89 @@ def test_missing_saved_ca_does_not_break_startup(tmp_path):
     tracker = make(tmp_path).get("/api/status").json()["tracker"]
     assert tracker["caFile"] is None and "не найден" in tracker["caError"]
 
+
+
+# --- Избранное, системы, саммари, оценки по задачам ------------------------------
+def demo42(client):
+    return next(r for r in client.get("/api/releases").json() if r["release"] == "DEMO-42")
+
+
+def test_demo_has_releases_of_several_systems(tmp_path):
+    client = make(tmp_path)
+    names = {r["release"] for r in client.get("/api/releases").json()}
+    assert {"DEMO-42", "UVZ-1207", "UVZ-1311", "KALITA-88"} <= names
+    assert client.get("/api/systems").json()["UVZ"]
+    assert client.put("/api/systems/kalita", json={"name": "Касса"}, headers=H).json()["KALITA"] == "Касса"
+    assert "KALITA" not in client.put("/api/systems/KALITA", json={"name": " "}, headers=H).json()
+
+
+def test_favorites(tmp_path):
+    client = make(tmp_path)
+    assert client.put("/api/favorites/DEMO-105", headers=H).json() == ["DEMO-105"]
+    assert client.put("/api/favorites/DEMO-105", headers=H).json() == ["DEMO-105"]
+    assert client.put("/api/favorites/не ключ", headers=H).status_code == 400
+    assert client.delete("/api/favorites/DEMO-105", headers=H).json() == []
+
+
+def test_compare_shows_description_changes(tmp_path):
+    client = make(tmp_path)
+    snaps = demo42(client)["snapshots"]
+    diff = client.get(f"/api/compare?base={snaps[1]['id']}&target={snaps[0]['id']}").json()
+    old, new = next(c["changes"]["description"] for c in diff["changed"] if "description" in c["changes"])
+    assert old != new and "\n" in new
+
+
+def test_story_summaries_resume_and_insights(tmp_path):
+    down = {"on": False}
+    seen = []
+
+    def handler(request: httpx.Request):
+        body = json.loads(request.content)
+        assert "changes" in body["messages"][0]["content"]
+        if down["on"]:
+            return httpx.Response(503, json={"error": "down"})
+        seen.append(card_key(body))
+        if len(seen) == 3:
+            down["on"] = True
+        return completion(json.dumps({"summary": "Добавляет роль", "changes": ["новая роль"], "security": "права"},
+                                     ensure_ascii=False))
+
+    client = make(tmp_path, gigacode_transport=httpx.MockTransport(handler), gigacode_retry_delays=())
+    snapshot_id = demo42(client)["snapshots"][0]["id"]
+    snapshot = client.get(f"/api/snapshots/{snapshot_id}").json()
+    stories = [t["key"] for t in snapshot["tasks"] if t["category"] == "story"]
+    defect = next(t["key"] for t in snapshot["tasks"] if t["category"] == "defect")
+
+    def wait_job():
+        for _ in range(200):
+            data = client.get(f"/api/snapshots/{snapshot_id}/insights").json()
+            if not data["job"]["active"]:
+                return data
+            time.sleep(0.02)
+        raise AssertionError("саммари не закончились")
+
+    assert client.post("/api/summaries", json={"snapshotId": snapshot_id}, headers=H).status_code == 200
+    data = wait_job()
+    assert len(data["summaries"]) == 3 and data["job"]["error"].startswith("Пауза")
+    assert data["stories"] == len(stories) and all(k in stories for k in data["summaries"])
+
+    down["on"] = False
+    resumed = client.post("/api/summaries", json={"snapshotId": snapshot_id}, headers=H)
+    assert resumed.status_code == 200, resumed.text
+    data = wait_job()
+    assert data["job"]["error"] is None, data["job"]
+    assert set(data["summaries"]) == set(stories), (data["job"], len(data["summaries"]), len(stories), seen)
+    assert len(seen) == len(stories)  # повторно не отправлялись
+    assert all(s["current"] for s in data["summaries"].values())
+    assert client.post("/api/summaries", json={"snapshotId": snapshot_id}, headers=H).status_code == 400
+    assert client.post("/api/summaries", json={"snapshotId": snapshot_id, "keys": [defect], "force": True},
+                       headers=H).status_code == 400  # дефектам саммари не нужно
+
+
+def test_insights_show_latest_analysis(tmp_path):
+    client = make(tmp_path, gigacode_transport=httpx.MockTransport(lambda r: completion(json.dumps(GOOD))),
+                  gigacode_retry_delays=())
+    wait_run(client, start(client, ["DEMO-101"]))
+    snapshot_id = client.get("/api/releases").json()[0]["snapshots"][0]["id"]
+    analysis = client.get(f"/api/snapshots/{snapshot_id}/insights").json()["analysis"]
+    assert analysis["DEMO-101"]["severity"] == "high" and analysis["DEMO-101"]["runId"]

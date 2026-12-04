@@ -233,29 +233,34 @@ class Analyzer:
                     raise Stopped from None
         raise AssertionError("unreachable")
 
-    def analyze(self, client: httpx.Client, stop: Event, base: str, token: str | None, prompt: str,
-                task: dict) -> tuple[dict, str]:
+    def client(self) -> httpx.Client:
+        return httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=False, transport=self.transport, trust_env=False)
+
+    def ask(self, client: httpx.Client, stop: Event, base: str, token: str | None, system: str, task: dict,
+            parser: Callable[[str], dict]) -> tuple[dict, str]:
         """Одна карточка: запрос и разбор; если ответ не по контракту, один раз просим исправить."""
-        messages = [{"role": "system", "content": prompt.strip() + CONTRACT},
-                    {"role": "user", "content": card_message(task)}]
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": card_message(task)}]
         raw = self._post_with_retries(stop, client, base, token, messages, task["key"])
         try:
-            return parse_result(raw), raw
+            return parser(raw), raw
         except CardError as error:
             self.journal.add("GigaCode", f"{task['key']}: ответ не по контракту ({error}), прошу исправить", failed=True)
             messages += [{"role": "assistant", "content": raw},
                          {"role": "user", "content": f"Ответ не прошёл проверку: {error}. "
                                                      "Верни только JSON-объект строго по контракту, без пояснений."}]
         raw = self._post_with_retries(stop, client, base, token, messages, task["key"])
-        return parse_result(raw), raw
+        return parser(raw), raw
+
+    def analyze(self, client: httpx.Client, stop: Event, base: str, token: str | None, prompt: str,
+                task: dict) -> tuple[dict, str]:
+        return self.ask(client, stop, base, token, prompt.strip() + CONTRACT, task, parse_result)
 
     # --- сам запуск ----------------------------------------------------------
     def run(self, run_id: int, tasks: list[dict], base: str, token: str | None, prompt: str, stop: Event,
             client_factory: Callable[[], httpx.Client] | None = None) -> None:
         state, error = "done", None
         try:
-            factory = client_factory or (lambda: httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=False,
-                                                              transport=self.transport, trust_env=False))
+            factory = client_factory or self.client
             with factory() as client:
                 for task in tasks:
                     if stop.is_set():

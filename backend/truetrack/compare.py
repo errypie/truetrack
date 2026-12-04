@@ -1,6 +1,6 @@
 """Сравнение двух снимков одного релиза."""
 
-FIELDS = ("status", "assignee", "title", "priority", "kind")
+FIELDS = ("status", "assignee", "title", "priority", "kind", "description")
 
 
 def compare(old: list[dict], new: list[dict]) -> dict:

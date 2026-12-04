@@ -18,6 +18,10 @@ export interface Task {
   jiraKeys: string[];
   missing: boolean;
   url: string | null;
+  /** Дополняются на клиенте из /insights и /favorites. */
+  favorite?: boolean;
+  analysis?: Analysis;
+  summary?: StorySummary;
 }
 
 export interface Status {
@@ -41,7 +45,7 @@ export interface Comparison {
   target: { id: number; fetchedAt: string };
   added: Task[];
   removed: Task[];
-  changed: { key: string; title: string; changes: Partial<Record<'status' | 'assignee' | 'title' | 'priority' | 'kind', [string, string]>> }[];
+  changed: { key: string; title: string; changes: Partial<Record<'status' | 'assignee' | 'title' | 'priority' | 'kind' | 'description', [string, string]>> }[];
 }
 export interface Prompt { name: string; body: string }
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
@@ -56,6 +60,10 @@ export interface Assessment {
 export interface Answer {
   key: string; title: string; status: 'done' | 'error'; raw: string; error: string | null; result: Assessment | null;
 }
+export interface Analysis extends Assessment { runId: number }
+export interface StorySummary { summary: string; changes: string[]; security: string; current: boolean; createdAt: string }
+export interface SummaryJob { active: boolean; release?: string; total?: number; done?: number; errors?: number; current?: string | null; error?: string | null }
+export interface Insights { analysis: Record<string, Analysis>; summaries: Record<string, StorySummary>; stories: number; job: SummaryJob }
 export interface RunReport extends Run { active: boolean; answers: Answer[] }
 export interface JournalEvent {
   id: number; time: string; source: string; message: string; body: string | null; note: string | null; failed: boolean;
@@ -105,6 +113,14 @@ export const api = {
     request<{ runId: number }>('POST', '/api/runs', { snapshotId, prompt, keys }),
   runs: () => request<Run[]>('GET', '/api/runs'),
   run: (id: number) => request<RunReport>('GET', `/api/runs/${id}`),
+  favorites: () => request<string[]>('GET', '/api/favorites'),
+  setFavorite: (key: string, on: boolean) => request<string[]>(on ? 'PUT' : 'DELETE', `/api/favorites/${encodeURIComponent(key)}`),
+  systems: () => request<Record<string, string>>('GET', '/api/systems'),
+  setSystem: (code: string, name: string) => request<Record<string, string>>('PUT', `/api/systems/${encodeURIComponent(code)}`, { name }),
+  insights: (snapshotId: number) => request<Insights>('GET', `/api/snapshots/${snapshotId}/insights`),
+  startSummaries: (snapshotId: number, keys?: string[], force = false) =>
+    request<SummaryJob>('POST', '/api/summaries', { snapshotId, keys, force }),
+  stopSummaries: () => request<unknown>('POST', '/api/summaries/stop'),
   resumeRun: (id: number) => request<RunReport>('POST', `/api/runs/${id}/resume`),
   stopRun: (id: number) => request<unknown>('POST', `/api/runs/${id}/stop`),
   journal: (after: number) => request<JournalEvent[]>('GET', `/api/journal?after=${after}`),

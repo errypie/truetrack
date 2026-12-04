@@ -38,6 +38,22 @@ CREATE TABLE IF NOT EXISTS answers (
   error TEXT,
   PRIMARY KEY (run_id, task_key)
 );
+CREATE TABLE IF NOT EXISTS favorites (
+  origin TEXT NOT NULL,
+  tenant TEXT NOT NULL,
+  task_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (origin, tenant, task_key)
+);
+CREATE TABLE IF NOT EXISTS summaries (
+  origin TEXT NOT NULL,
+  tenant TEXT NOT NULL,
+  task_key TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  result TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (origin, tenant, task_key)
+);
 """
 
 # Колонки, добавленные после первой версии схемы: старые базы догоняются ALTER TABLE.
@@ -199,3 +215,44 @@ class Store:
             rows = db.execute("SELECT * FROM answers WHERE run_id=? ORDER BY rowid", (run_id,)).fetchall()
         return [{"key": r["task_key"], "status": r["status"], "raw": r["answer"], "error": r["error"],
                  "result": json.loads(r["result"]) if r["result"] else None} for r in rows]
+
+    def latest_analysis(self, origin: str, tenant: str, release: str) -> dict[str, dict]:
+        """Последняя успешная оценка каждой задачи релиза по всем его запускам."""
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT a.task_key, a.result, a.run_id FROM answers a JOIN runs r ON r.id=a.run_id "
+                "JOIN snapshots s ON s.id=r.snapshot_id WHERE s.origin=? AND s.tenant=? AND s.release=? "
+                "AND a.status='done' AND a.result IS NOT NULL ORDER BY a.run_id DESC", (origin, tenant, release)).fetchall()
+        found: dict[str, dict] = {}
+        for r in rows:
+            found.setdefault(r["task_key"], {**json.loads(r["result"]), "runId": r["run_id"]})
+        return found
+
+    # Избранное
+    def favorites(self, origin: str, tenant: str) -> list[str]:
+        with self.db() as db:
+            return [r["task_key"] for r in db.execute(
+                "SELECT task_key FROM favorites WHERE origin=? AND tenant=? ORDER BY created_at", (origin, tenant))]
+
+    def set_favorite(self, origin: str, tenant: str, key: str, on: bool) -> None:
+        with self.db() as db:
+            if on:
+                db.execute("INSERT OR IGNORE INTO favorites VALUES (?,?,?,?)", (origin, tenant, key, now()))
+            else:
+                db.execute("DELETE FROM favorites WHERE origin=? AND tenant=? AND task_key=?", (origin, tenant, key))
+
+    # Саммари историй
+    def save_summary(self, origin: str, tenant: str, key: str, digest: str, result: dict) -> None:
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO summaries VALUES (?,?,?,?,?,?)",
+                       (origin, tenant, key, digest, json.dumps(result, ensure_ascii=False), now()))
+
+    def summaries(self, origin: str, tenant: str, keys: list[str]) -> dict[str, dict]:
+        """{key: {**result, digest, createdAt}} для указанных задач."""
+        if not keys:
+            return {}
+        with self.db() as db:
+            rows = db.execute(
+                f"SELECT * FROM summaries WHERE origin=? AND tenant=? AND task_key IN ({','.join('?' * len(keys))})",
+                (origin, tenant, *keys)).fetchall()
+        return {r["task_key"]: {**json.loads(r["result"]), "digest": r["digest"], "createdAt": r["created_at"]} for r in rows}

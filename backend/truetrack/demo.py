@@ -6,6 +6,8 @@ import random
 from .parsing import LINK_FIND, UNIT_FIND
 
 DEMO_RELEASE = "DEMO-42"
+# Несколько релизов разных систем — чтобы было видно группировку по коду (UVZ, KALITA…).
+DEMO_RELEASES = (DEMO_RELEASE, "UVZ-1207", "UVZ-1311", "KALITA-88")
 DEMO_ORIGIN = "https://demo.truetrack.local"
 
 PEOPLE = ["Анна Волкова", "Илья Петров", "Мария Соколова", "Дмитрий Орлов", "Екатерина Лебедева", "Павел Морозов"]
@@ -45,6 +47,7 @@ def _base_tasks() -> dict[str, dict]:
             "author": rnd.choice(PEOPLE),
             "created": f"2026-{rnd.randint(9, 11):02d}-{rnd.randint(1, 28):02d}",
             "jira": f"JRA-{2000 + index}" if category == "story" and index % 3 else "",
+            "rev": 0,
         }
     return tasks
 
@@ -62,6 +65,9 @@ def demo_state(variant: int) -> dict[str, dict]:
         for key in rnd.sample(keys, 2):
             if key in tasks:
                 tasks[key]["assignee"] = rnd.choice(PEOPLE)
+        for key in rnd.sample(keys, 4):
+            if key in tasks:
+                tasks[key]["rev"] += 1
         tasks.pop(keys[step * 5], None)
         for extra in range(2):
             title = TOPICS[36 + (step - 1) * 2 + extra]
@@ -70,9 +76,62 @@ def demo_state(variant: int) -> dict[str, dict]:
                 "code": key, "kind": "Дефект" if extra else "История", "category": "defect" if extra else "story",
                 "summary": title, "status": "Открыт", "priority": "Высокий" if extra else "Средний",
                 "assignee": PEOPLE[(step + extra) % len(PEOPLE)], "author": PEOPLE[0],
-                "created": "2026-12-0" + str(step), "jira": "",
+                "created": "2026-12-0" + str(step), "jira": "", "rev": 0,
             }
     return tasks
+
+
+ROLES = ["администратор команды", "аудитор", "владелец проекта", "сотрудник поддержки", "пользователь"]
+DATA = ["персональные данные сотрудников", "журнал действий", "токены доступа", "настройки ролей", "вложения задач"]
+
+
+def description(task: dict) -> str:
+    """Правдоподобное описание с ссылками и упоминаниями задач; rev меняет текст между снимками."""
+    rnd = random.Random(task["code"])
+    number = int(task["code"].rsplit("-", 1)[1])
+    rev = task.get("rev", 0)
+    wiki = f"https://confluence.demo.local/display/SEC/{task['code']}"
+    related = f"DEMO-{101 + (number * 7) % 36}"
+    if task["category"] == "defect":
+        lines = [
+            f"{task['summary']}.",
+            "",
+            "Шаги воспроизведения:",
+            "1. Войти под учётной записью с ролью «Аудитор».",
+            f"2. Открыть раздел и выполнить действие из описания ({related}).",
+            "3. Обновить страницу.",
+            "",
+            "Ожидаемо: операция выполняется, в журнале появляется событие.",
+            "Фактически: " + ("ошибка 500, событие не записывается." if rev == 0 else
+                              "ошибка 500, событие записывается дважды; в логе виден идентификатор сессии."),
+            "",
+            f"Логи: https://grafana.demo.local/d/api?var-task={task['code']}",
+        ]
+    else:
+        # Все случайные выборы — заранее и в одном порядке, чтобы rev менял только то, что должен.
+        role, author, extra_role = rnd.choice(ROLES), rnd.choice(ROLES), rnd.choice(ROLES)
+        hidden, touched = rnd.choice(DATA), rnd.choice(DATA)
+        criteria = [
+            f"Доступ есть только у роли «{role}»; остальные получают 403.",
+            "Изменения пишутся в журнал аудита с автором и временем.",
+            f"В логи и выгрузки в открытом виде не попадают: {hidden}.",
+        ]
+        if rev >= 1:
+            criteria[0] = f"Доступ есть у ролей «{extra_role}» и «администратор команды»; остальные получают 403."
+            criteria.append("Выгрузка доступна через публичный API с токеном.")
+        if rev >= 2:
+            criteria.append("Срок хранения записей — 180 дней, затем удаление.")
+        lines = [
+            f"Как {author}, я хочу: {task['summary'].lower()}, чтобы не терять контроль над изменениями.",
+            "",
+            f"Контекст: затрагивает {touched}. Требования ИБ — {wiki}",
+            "",
+            "Критерии приёмки:",
+            *[f"- {c}" for c in criteria],
+            "",
+            f"Связано с {related}. Макет: https://figma.demo.local/file/{number}",
+        ]
+    return "\n".join(lines)
 
 
 def _unit(task: dict) -> dict:
@@ -92,7 +151,7 @@ def _unit(task: dict) -> dict:
             "status": {"name": task["status"]},
             "priority": {"name": task["priority"]},
             "createdAt": task["created"] + "T10:00:00Z",
-            "descriptionPlain": f"{task['summary']}. Описание вымышленной задачи для проверки интерфейса.",
+            "descriptionPlain": description(task),
         },
         "attributes": attributes,
     }
@@ -118,14 +177,18 @@ class DemoTracker:
         return payload
 
     def _answer(self, path: str, body: dict):
-        tasks = demo_state(self.variant) if body.get("unitId", DEMO_RELEASE) == DEMO_RELEASE else {}
+        tasks = demo_state(self.variant)
         if path == LINK_FIND:
+            release = body.get("unitId", DEMO_RELEASE)
             keys = list(tasks)
+            if release != DEMO_RELEASE:  # другие релизы демо — свой воспроизводимый поднабор задач
+                rnd = random.Random(release)
+                base = set(rnd.sample(sorted(_base_tasks()), rnd.randint(12, 20)))
+                keys = [k for k in keys if k in base or (k not in _base_tasks() and random.Random(release + k).random() < 0.5)]
             page = body["page"]["page"]["page"]
             chunk = keys[(page - 1) * 20: page * 20] if page >= 1 else []
-            return {"items": [{"sourceUnitId": DEMO_RELEASE, "targetUnitId": k} for k in chunk],
+            return {"items": [{"sourceUnitId": release, "targetUnitId": k} for k in chunk],
                     "totalElements": len(keys), "hasNext": page * 20 < len(keys)}
         if path == UNIT_FIND:
-            tasks = demo_state(self.variant)
             return {"items": [_unit(tasks[k]) for k in body["filters"]["units"] if k in tasks]}
         raise AssertionError(path)

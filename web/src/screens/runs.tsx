@@ -6,6 +6,7 @@ import { useRun, useRuns } from '../lib/queries';
 import { href } from '../lib/router';
 import { questionsMarkdown, SEVERITIES, severityOf, severityRank } from '../lib/severity';
 import { formatWhen } from '../lib/tasks';
+import { SeverityBadge } from '../parts';
 import { Button, Card, Chip, cx, Empty, Key, Loaded, Notice, PageHeader, Progress } from '../ui';
 
 const STATE: Record<RunState, { label: string; cls: string }> = {
@@ -107,16 +108,6 @@ function Items({ title, items, accent }: { title: string; items: string[]; accen
     <Section title={title} accent={accent}>
       <ul className="list-disc space-y-1 pl-5 text-fill marker:text-muted">{items.map((t, i) => <li key={i}>{t}</li>)}</ul>
     </Section>
-  );
-}
-
-function SeverityBadge({ severity }: { severity: Severity }) {
-  const s = severityOf(severity);
-  return (
-    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[13px] font-semibold"
-      style={{ color: s.color, background: `color-mix(in srgb, ${s.color} 14%, transparent)` }}>
-      <span className="size-1.5 rounded-full" style={{ background: s.color }} aria-hidden="true" />{s.label}
-    </span>
   );
 }
 
