@@ -1,0 +1,179 @@
+import json
+import time
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from truetrack.api import Config, create_app
+from truetrack.compare import compare
+from truetrack.journal import REDACTED, redact
+from truetrack.parsing import LINK_FIND, UNIT_FIND, ParseError, load_release, normalize_unit, status_group
+
+H = {"X-TrueTrack": "1"}
+
+
+def make(tmp_path, **kwargs):
+    return TestClient(create_app(Config(home=tmp_path, web_dist=None, **kwargs)), base_url="http://127.0.0.1")
+
+
+# --- Разбор -----------------------------------------------------------------
+
+def fake_post(links_by_page, units, total=None):
+    calls = []
+
+    def post(path, body, release):
+        calls.append((path, body))
+        if path == LINK_FIND:
+            page = body["page"]["page"]["page"]
+            payload = {"content": links_by_page.get(page, [])}
+            if total is not None:
+                payload["totalElements"] = total
+            return payload
+        return {"items": [units[k] for k in body["filters"]["units"] if k in units]}
+
+    return post, calls
+
+
+def test_pagination_starts_at_page_one_and_falls_back_to_zero():
+    links = {0: [{"source": "REL-1", "destination": "A-1"}], 1: [{"source": "REL-1", "destination": "A-2"}]}
+    post, calls = fake_post(links, {"A-1": {"unit": {"code": "A-1", "summary": "x"}}}, total=2)
+    tasks, stats = load_release(post, "REL-1")
+    pages = [b["page"]["page"]["page"] for p, b in calls if p == LINK_FIND]
+    assert pages[0] == 1 and 0 in pages
+    assert [t["key"] for t in tasks] == ["A-2", "A-1"]
+    assert stats["missing"] == 1 and tasks[0]["missing"] is True
+
+
+def test_deleted_links_are_skipped():
+    links = {1: [{"sourceUnitId": "REL-1", "targetUnitId": "A-1", "deleted": True},
+                 {"sourceUnitId": "REL-1", "targetUnitId": "A-2"}]}
+    post, _ = fake_post(links, {})
+    tasks, stats = load_release(post, "REL-1")
+    assert [t["key"] for t in tasks] == ["A-2"] and stats["deleted"] == 1
+
+
+def test_count_mismatch_is_an_error():
+    post, _ = fake_post({1: [{"source": "REL-1", "destination": "A-1"}]}, {}, total=5)
+    with pytest.raises(ParseError, match="1 из 5"):
+        load_release(post, "REL-1")
+
+
+def test_normalize_unit_reads_nested_contract():
+    row = {"code": "A-7", "suit": {"code": "bug", "name": "Дефект"}, "summary": "Падает", "status": {"name": "В работе"},
+           "descriptionPlain": "текст", "attributes": [
+               {"attribute": {"code": "assigned_to", "name": "Исполнитель"}, "value": {"lastName": "Иванов", "firstName": "Пётр"}},
+               {"attribute": {"code": "br_jira", "name": "BR"}, "valueAsString": "jra-1, JRA-2"},
+               {"attribute": {"code": "ignored"}, "value": "x"}]}
+    task = normalize_unit(row, "A-7")
+    assert task["category"] == "defect" and task["statusGroup"] == "progress"
+    assert task["assignee"] == "Иванов Пётр" and task["jiraKeys"] == ["JRA-1", "JRA-2"]
+    assert "ignored" not in task["attributes"]
+
+
+@pytest.mark.parametrize("status,group", [("Не готово", "todo"), ("Готово", "done"), ("На проверке", "review"),
+                                          ("В работе", "progress"), ("Открыт", "todo"), ("Странный", "other")])
+def test_status_groups(status, group):
+    assert status_group(status) == group
+
+
+def test_redact():
+    data = {"Cookie": "a=b", "nested": {"accessToken": "x", "text": "session=SECRETVALUE1"}}
+    out = redact(data, ["SECRETVALUE1"])
+    assert out["Cookie"] == REDACTED and out["nested"]["accessToken"] == REDACTED
+    assert "SECRETVALUE1" not in json.dumps(out)
+
+
+def test_compare():
+    a = [{"key": "A-1", "title": "t", "status": "Открыт"}, {"key": "A-2", "title": "u", "status": "Открыт"}]
+    b = [{"key": "A-1", "title": "t", "status": "Готово"}, {"key": "A-3", "title": "v", "status": "Открыт"}]
+    diff = compare(a, b)
+    assert [t["key"] for t in diff["added"]] == ["A-3"]
+    assert [t["key"] for t in diff["removed"]] == ["A-2"]
+    assert diff["changed"][0]["changes"] == {"status": ["Открыт", "Готово"]}
+
+
+# --- API --------------------------------------------------------------------
+
+def test_demo_has_two_snapshots_and_compare(tmp_path):
+    client = make(tmp_path)
+    assert client.get("/api/status").json()["mode"] == "demo"
+    releases = client.get("/api/releases").json()
+    snaps = releases[0]["snapshots"]
+    assert releases[0]["release"] == "DEMO-42" and len(snaps) == 2
+    snapshot = client.get(f"/api/snapshots/{snaps[0]['id']}").json()
+    assert len(snapshot["tasks"]) > 30 and not any(t["missing"] for t in snapshot["tasks"])
+    diff = client.get(f"/api/compare?base={snaps[1]['id']}&target={snaps[0]['id']}").json()
+    assert diff["added"] and diff["removed"] and diff["changed"]
+
+
+def test_mutation_requires_header(tmp_path):
+    client = make(tmp_path)
+    assert client.post("/api/releases/load", json={"release": "DEMO-42"}).status_code == 403
+    assert client.post("/api/releases/load", json={"release": "DEMO-42"}, headers=H).json()["cached"] is True
+
+
+def test_foreign_host_rejected(tmp_path):
+    client = TestClient(create_app(Config(home=tmp_path, web_dist=None)), base_url="http://evil.example")
+    assert client.get("/api/status").status_code == 400
+
+
+def test_live_load_with_cookie_and_401(tmp_path):
+    seen = {}
+
+    def handler(request: httpx.Request):
+        seen["cookie"] = request.headers.get("cookie")
+        body = json.loads(request.content)
+        if request.url.path == LINK_FIND:
+            if body["unitId"] == "BAD-1":
+                return httpx.Response(401, json={"message": "no"})
+            items = [{"source": "REL-1", "destination": "A-1"}] if body["page"]["page"]["page"] == 1 else []
+            return httpx.Response(200, json={"items": items})
+        return httpx.Response(200, json={"items": [{"unit": {"code": "A-1", "summary": "Задача", "status": "Готово"}}]})
+
+    client = make(tmp_path, origin="https://tracker.example", tracker_transport=httpx.MockTransport(handler))
+    assert client.post("/api/releases/load", json={"release": "REL-1"}, headers=H).status_code == 401
+    client.put("/api/tracker/cookie", json={"cookie": "Cookie: sid=abcdefgh123; x=1"}, headers=H)
+    result = client.post("/api/releases/load", json={"release": "rel-1"}, headers=H).json()
+    assert seen["cookie"] == "sid=abcdefgh123; x=1"
+    snapshot = client.get(f"/api/snapshots/{result['snapshotId']}").json()
+    assert snapshot["tasks"][0]["statusGroup"] == "done"
+    assert snapshot["tasks"][0]["url"].startswith("https://tracker.example/swtr/tasks/units/all/unit/A-1")
+    assert "abcdefgh123" not in json.dumps(client.get("/api/journal").json())
+    assert client.post("/api/releases/load", json={"release": "BAD-1", "refresh": True}, headers=H).status_code == 401
+    assert client.get("/api/status").json()["tracker"]["hasCookie"] is False
+
+
+def test_bad_cookie_and_origin(tmp_path):
+    client = make(tmp_path)
+    assert client.put("/api/tracker", json={"origin": "http://x"}, headers=H).status_code == 400
+    assert client.put("/api/tracker", json={"origin": "https://t.example"}, headers=H).json()["mode"] == "live"
+    assert client.put("/api/tracker/cookie", json={"cookie": "no equals"}, headers=H).status_code == 400
+    assert client.delete("/api/tracker", headers=H).json()["mode"] == "demo"
+
+
+def test_analysis_run(tmp_path):
+    def handler(request: httpx.Request):
+        assert request.headers["authorization"] == "Bearer tok"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Риски: нет"}}]})
+
+    client = make(tmp_path, gigacode_transport=httpx.MockTransport(handler))
+    client.put("/api/gigacode", json={"base": "http://127.0.0.1:8765", "token": "tok"}, headers=H)
+    snapshot_id = client.get("/api/releases").json()[0]["snapshots"][0]["id"]
+    run_id = client.post("/api/runs", json={"snapshotId": snapshot_id, "prompt": "Обзор безопасности",
+                                            "keys": ["DEMO-101", "DEMO-102"]}, headers=H).json()["runId"]
+    for _ in range(50):
+        run = client.get(f"/api/runs/{run_id}").json()
+        if run["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert run["state"] == "done" and len(run["answers"]) == 2
+    assert "tok" not in json.dumps(client.get("/api/journal").json())
+
+
+def test_prompts_crud(tmp_path):
+    client = make(tmp_path)
+    client.put("/api/prompts", json={"name": "A", "body": "b"}, headers=H)
+    assert client.put("/api/prompts", json={"name": "A", "body": "c"}, headers=H).status_code == 409
+    names = [p["name"] for p in client.put("/api/prompts", json={"name": "B", "body": "c", "original": "A"}, headers=H).json()]
+    assert "B" in names and "A" not in names

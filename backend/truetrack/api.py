@@ -1,0 +1,334 @@
+"""JSON API и раздача собранного фронтенда."""
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Lock
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .analysis import DEFAULT_BASE, Analyzer, normalize_base
+from .compare import compare
+from .demo import DEMO_RELEASE, DemoTracker
+from .journal import Journal
+from .parsing import KEY, ParseError, load_release
+from .sbertrack import SberTrackClient, TrackerError, Unauthorized
+from .store import Store
+
+WEB_DIST = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        self.status = status
+        self.message = message
+
+
+@dataclass
+class Config:
+    home: Path
+    origin: str | None = None
+    tenant: str = "default"
+    ca_file: str | None = None
+    web_dist: Path | None = WEB_DIST
+    tracker_transport: httpx.BaseTransport | None = None
+    gigacode_transport: httpx.BaseTransport | None = None
+
+
+@dataclass
+class State:
+    config: Config
+    store: Store
+    journal: Journal
+    analyzer: Analyzer
+    tracker: SberTrackClient | DemoTracker | None = None
+    gigacode_token: str | None = None
+    lock: Lock = field(default_factory=Lock)
+
+    @property
+    def demo(self) -> bool:
+        return isinstance(self.tracker, DemoTracker)
+
+    def scope(self) -> tuple[str, str]:
+        return self.tracker.origin, self.tracker.tenant
+
+
+class TrackerIn(BaseModel):
+    origin: str = Field(max_length=300)
+    tenant: str = Field(default="default", max_length=100)
+
+
+class CookieIn(BaseModel):
+    cookie: str = Field(max_length=20_000)
+
+
+class LoadIn(BaseModel):
+    release: str = Field(max_length=80)
+    refresh: bool = False
+
+
+class PromptIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=20_000)
+    original: str | None = None
+
+
+class GigaCodeIn(BaseModel):
+    base: str = Field(max_length=300)
+    token: str | None = Field(default=None, max_length=4000)
+    clearToken: bool = False
+
+
+class RunIn(BaseModel):
+    snapshotId: int
+    prompt: str
+    keys: list[str] | None = None
+
+
+def seed_demo(state: State) -> None:
+    origin, tenant = state.scope()
+    if state.store.latest_snapshot_id(origin, tenant, DEMO_RELEASE):
+        return
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+    for variant, stamp in ((0, week_ago), (1, None)):
+        state.tracker.variant = variant
+        tasks, stats = load_release(state.tracker.post, DEMO_RELEASE)
+        state.store.add_snapshot(origin, tenant, DEMO_RELEASE, tasks, stats, stamp)
+
+
+def create_app(config: Config) -> FastAPI:
+    journal = Journal()
+    store = Store(config.home / "truetrack.sqlite3")
+    state = State(config, store, journal, Analyzer(store, journal, config.gigacode_transport))
+
+    def use_demo() -> None:
+        state.tracker = DemoTracker(journal)
+        seed_demo(state)
+
+    def use_tracker(origin: str, tenant: str) -> None:
+        state.tracker = SberTrackClient(origin, tenant, journal=journal, ca_file=config.ca_file,
+                                        transport=config.tracker_transport)
+
+    journal.add("Приложение", "TrueTrack запущен")
+    saved = store.get_setting("tracker")
+    if config.origin:
+        use_tracker(config.origin, config.tenant)
+    elif saved:
+        use_tracker(saved["origin"], saved["tenant"])
+    else:
+        use_demo()
+    journal.add("Приложение", "Деморежим" if state.demo else f"Подключение: {state.tracker.origin}")
+
+    app = FastAPI(title="TrueTrack", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        # Собственный заголовок нельзя отправить с чужого сайта без CORS — это защита от CSRF.
+        if request.method not in {"GET", "HEAD"} and request.headers.get("x-truetrack") != "1":
+            return JSONResponse({"error": {"message": "Запрос отклонён."}}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        return response
+
+    @app.exception_handler(ApiError)
+    async def api_error(_: Request, error: ApiError):
+        return JSONResponse({"error": {"message": error.message}}, status_code=error.status)
+
+    def status() -> dict:
+        tracker = state.tracker
+        return {
+            "mode": "demo" if state.demo else "live",
+            "tracker": {"origin": tracker.origin, "tenant": tracker.tenant, "hasCookie": bool(tracker.cookie)},
+            "demoRelease": DEMO_RELEASE if state.demo else None,
+            "gigacode": {"base": store.get_setting("gigacode_base", DEFAULT_BASE), "hasToken": bool(state.gigacode_token)},
+        }
+
+    @app.get("/api/status")
+    def get_status():
+        return status()
+
+    @app.put("/api/tracker")
+    def put_tracker(body: TrackerIn):
+        with state.lock:
+            try:
+                use_tracker(body.origin, body.tenant)
+            except ValueError as error:
+                raise ApiError(400, str(error)) from None
+            store.set_setting("tracker", {"origin": state.tracker.origin, "tenant": state.tracker.tenant})
+            journal.add("Приложение", f"Подключение: {state.tracker.origin} · tenant {state.tracker.tenant}")
+        return status()
+
+    @app.delete("/api/tracker")
+    def delete_tracker():
+        with state.lock:
+            store.set_setting("tracker", None)
+            use_demo()
+            journal.add("Приложение", "Включён деморежим")
+        return status()
+
+    @app.put("/api/tracker/cookie")
+    def put_cookie(body: CookieIn):
+        if state.demo:
+            raise ApiError(400, "В деморежиме Cookie не нужен.")
+        try:
+            state.tracker.set_cookie(body.cookie)
+        except ValueError as error:
+            raise ApiError(400, str(error)) from None
+        journal.add("Приложение", "Cookie обновлён")
+        return status()
+
+    @app.delete("/api/tracker/cookie")
+    def delete_cookie():
+        if not state.demo:
+            state.tracker.cookie = None
+            journal.add("Приложение", "Cookie удалён из памяти")
+        return status()
+
+    @app.get("/api/releases")
+    def releases():
+        return store.releases(*state.scope())
+
+    @app.post("/api/releases/load")
+    def load(body: LoadIn):
+        release = body.release.strip().upper()
+        if not KEY.fullmatch(release):
+            raise ApiError(400, "Введи ключ релиза в формате PROJECT-123.")
+        if state.demo and release != DEMO_RELEASE:
+            raise ApiError(400, f"В деморежиме доступен только {DEMO_RELEASE}.")
+        with state.lock:
+            origin, tenant = state.scope()
+            if not body.refresh and (latest := store.latest_snapshot_id(origin, tenant, release)):
+                journal.add("Приложение", f"{release}: открыт сохранённый снимок #{latest}")
+                return {"snapshotId": latest, "cached": True}
+            if state.demo:
+                count = len(next((r["snapshots"] for r in store.releases(origin, tenant) if r["release"] == release), []))
+                state.tracker.variant = min(count, 2)
+            journal.add("Приложение", f"{release}: загрузка из СберТрека")
+            try:
+                tasks, stats = load_release(state.tracker.post, release)
+            except Unauthorized as error:
+                state.tracker.cookie = None
+                journal.add("Приложение", str(error), failed=True)
+                raise ApiError(401, str(error)) from None
+            except (TrackerError, ParseError) as error:
+                journal.add("Приложение", str(error), failed=True)
+                raise ApiError(502, str(error)) from None
+            snapshot_id = store.add_snapshot(origin, tenant, release, tasks, stats)
+            journal.add("Приложение", f"{release}: снимок #{snapshot_id}, задач {len(tasks)}")
+        return {"snapshotId": snapshot_id, "cached": False}
+
+    @app.delete("/api/releases/{release}")
+    def delete_release(release: str):
+        store.delete_release(*state.scope(), release.upper())
+        return {"ok": True}
+
+    def get_snapshot(snapshot_id: int) -> dict:
+        snapshot = store.snapshot(snapshot_id, *state.scope())
+        if snapshot is None:
+            raise ApiError(404, "Снимок не найден для текущего подключения.")
+        return snapshot
+
+    @app.get("/api/snapshots/{snapshot_id}")
+    def snapshot(snapshot_id: int):
+        data = get_snapshot(snapshot_id)
+        for task in data["tasks"]:
+            task["url"] = state.tracker.unit_url(task["key"])
+        return data
+
+    @app.get("/api/compare")
+    def compare_snapshots(base: int, target: int):
+        old, new = get_snapshot(base), get_snapshot(target)
+        if old["release"] != new["release"]:
+            raise ApiError(400, "Сравнивать можно только снимки одного релиза.")
+        return {"base": {k: old[k] for k in ("id", "fetchedAt")}, "target": {k: new[k] for k in ("id", "fetchedAt")},
+                **compare(old["tasks"], new["tasks"])}
+
+    @app.get("/api/prompts")
+    def prompts():
+        return store.prompts()
+
+    @app.put("/api/prompts")
+    def save_prompt(body: PromptIn):
+        name, text = body.name.strip(), body.body.strip()
+        if not name or not text:
+            raise ApiError(400, "Введи название и текст промпта.")
+        if body.original != name and store.prompt_exists(name):
+            raise ApiError(409, "Промпт с таким названием уже есть.")
+        store.save_prompt(name, text, body.original)
+        return store.prompts()
+
+    @app.delete("/api/prompts/{name}")
+    def delete_prompt(name: str):
+        store.delete_prompt(name)
+        return store.prompts()
+
+    @app.put("/api/gigacode")
+    def put_gigacode(body: GigaCodeIn):
+        try:
+            store.set_setting("gigacode_base", normalize_base(body.base))
+        except ValueError as error:
+            raise ApiError(400, str(error)) from None
+        if body.clearToken:
+            state.gigacode_token = None
+        elif body.token and body.token.strip():
+            state.gigacode_token = body.token.strip()
+        return status()
+
+    @app.post("/api/runs")
+    def start_run(body: RunIn):
+        snapshot = get_snapshot(body.snapshotId)
+        prompt = next((p for p in store.prompts() if p["name"] == body.prompt), None)
+        if prompt is None:
+            raise ApiError(400, "Выбери промпт.")
+        tasks = [t for t in snapshot["tasks"] if not t["missing"] and (body.keys is None or t["key"] in body.keys)]
+        if not tasks:
+            raise ApiError(400, "Нет карточек для анализа.")
+        run_id = store.create_run(snapshot["id"], prompt["name"], len(tasks))
+        base = store.get_setting("gigacode_base", DEFAULT_BASE)
+        state.analyzer.start(run_id, tasks, base, state.gigacode_token, prompt["body"])
+        return {"runId": run_id}
+
+    @app.get("/api/runs")
+    def runs():
+        return store.runs(*state.scope())
+
+    @app.get("/api/runs/{run_id}")
+    def run(run_id: int):
+        found = store.runs(*state.scope(), run_id=run_id)
+        if not found:
+            raise ApiError(404, "Запуск не найден.")
+        snapshot = get_snapshot(found[0]["snapshotId"])
+        titles = {t["key"]: t["title"] for t in snapshot["tasks"]}
+        answers = [{**a, "title": titles.get(a["key"], "")} for a in store.answers(run_id)]
+        return {**found[0], "answers": answers}
+
+    @app.get("/api/journal")
+    def journal_events(after: int = 0):
+        return journal.since(after)
+
+    @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "DELETE"])
+    def not_found(rest: str):
+        raise ApiError(404, "Неизвестный адрес API.")
+
+    dist = config.web_dist
+    if dist and (dist / "index.html").exists():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+        @app.get("/{path:path}")
+        def spa(path: str):
+            candidate = (dist / path).resolve()
+            if path and candidate.is_file() and dist.resolve() in candidate.parents:
+                return FileResponse(candidate)
+            return FileResponse(dist / "index.html")
+
+    return app
