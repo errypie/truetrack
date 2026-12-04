@@ -8,7 +8,7 @@ import { Button, Chip } from '../ui';
 export function FilterBar({ tasks, filters, shown }: { tasks: Task[]; filters: Filters; shown: number }) {
   const { set } = useParams();
   const [q, setQ] = useState(filters.q);
-  useEffect(() => setQ(filters.q), [filters.q]);
+  useEffect(() => { setQ(filters.q); }, [filters.q]);
   useEffect(() => {
     const id = setTimeout(() => q !== filters.q && set({ q }), 200);
     return () => clearTimeout(id);

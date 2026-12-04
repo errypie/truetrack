@@ -3,6 +3,7 @@ import json
 import re
 import ssl
 from time import perf_counter
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -40,6 +41,20 @@ def normalize_cookie(value: str) -> str:
     return value
 
 
+def check_ca_file(path: str) -> str:
+    """Проверяет PEM-файл корпоративного CA и возвращает абсолютный путь."""
+    resolved = Path(path.strip()).expanduser()
+    if not resolved.is_absolute():
+        raise ValueError("Укажи полный путь к PEM-файлу, например /home/user/certs/ca.pem.")
+    if not resolved.is_file():
+        raise ValueError(f"Файл сертификата не найден: {resolved}")
+    try:
+        ssl.create_default_context(cafile=str(resolved))
+    except (ssl.SSLError, OSError) as error:
+        raise ValueError(f"Файл не похож на PEM-сертификат: {resolved} ({error.__class__.__name__}).") from None
+    return str(resolved)
+
+
 def cookie_secrets(cookie: str | None) -> list[str]:
     if not cookie:
         return []
@@ -55,7 +70,8 @@ class SberTrackClient:
         self.tenant = tenant.strip() or "default"
         self.journal = journal
         self.cookie: str | None = None
-        verify: ssl.SSLContext | bool = ssl.create_default_context(cafile=ca_file) if ca_file else True
+        self.ca_file = check_ca_file(ca_file) if ca_file else None
+        verify: ssl.SSLContext | bool = ssl.create_default_context(cafile=self.ca_file) if self.ca_file else True
         self._http = httpx.Client(verify=verify, follow_redirects=False, timeout=TIMEOUT, transport=transport)
 
     def set_cookie(self, value: str) -> None:

@@ -20,22 +20,32 @@ function TrackerForm({ status }: { status: Status }) {
   const live = status.mode === 'live';
   const [origin, setOrigin] = useState(live ? status.tracker.origin : '');
   const [tenant, setTenant] = useState(live ? status.tracker.tenant : 'default');
-  const save = useStatusMutation(({ o, t }: { o: string; t: string }) => api.setTracker(o, t));
+  const [caFile, setCaFile] = useState(status.tracker.caFile ?? '');
+  const save = useStatusMutation(() => api.setTracker(origin, tenant, caFile));
   const demo = useStatusMutation(api.useDemo);
   return (
-    <Section title="СберТрек" sub="Адрес сохраняется в базе. Снимки привязаны к адресу и tenant.">
-      <form className="grid gap-3 sm:grid-cols-[1fr_12rem_auto] sm:items-end" onSubmit={(e) => { e.preventDefault(); save.mutate({ o: origin, t: tenant }); }}>
+    <Section title="СберТрек" sub="Адрес, tenant и путь к сертификату сохраняются в базе. Снимки привязаны к адресу и tenant.">
+      <form className="grid gap-3 sm:grid-cols-[1fr_12rem]" onSubmit={(e) => { e.preventDefault(); save.mutate(undefined); }}>
         <Field label="HTTPS-адрес"><input className="field" value={origin} onChange={(e) => setOrigin(e.target.value)} placeholder="https://tracker.example" /></Field>
-        <Field label="Tenant"><input className="field" value={tenant} onChange={(e) => setTenant(e.target.value)} /></Field>
-        <Button type="submit" busy={save.isPending} disabled={!origin.trim()}>Подключить</Button>
+        <Field label="Tenant" hint="Значение tenant= из адреса задачи в СберТреке">
+          <input className="field" value={tenant} onChange={(e) => setTenant(e.target.value)} />
+        </Field>
+        <div className="sm:col-span-2">
+          <Field label="Корпоративный CA-сертификат (необязательно)"
+            hint="Полный путь к PEM-файлу на этой машине. Нужен, если СберТрек отвечает ошибкой проверки сертификата. Пустое поле — системные сертификаты.">
+            <input className="field font-mono text-[13px]" value={caFile} onChange={(e) => setCaFile(e.target.value)}
+              placeholder="/home/user/certs/corp-ca.pem" spellCheck={false} autoComplete="off" />
+          </Field>
+        </div>
+        <div className="sm:col-span-2"><Button type="submit" busy={save.isPending} disabled={!origin.trim()}>Сохранить и подключить</Button></div>
       </form>
       {save.isError && <div className="mt-3"><Notice>{errorText(save.error)}</Notice></div>}
+      {status.tracker.caError && <div className="mt-3"><Notice>{status.tracker.caError} Сейчас используются системные сертификаты.</Notice></div>}
       <div className="mt-4 flex flex-wrap items-center gap-3 text-sm text-muted">
-        {live ? <>Сейчас: {status.tracker.origin} · {status.tracker.tenant}
+        {live ? <>Сейчас: {status.tracker.origin} · {status.tracker.tenant}{status.tracker.caFile ? ` · CA: ${status.tracker.caFile}` : ''}
           <Button kind="ghost" onClick={() => demo.mutate(undefined)} busy={demo.isPending}>Перейти в деморежим</Button></>
           : 'Сейчас включён деморежим.'}
       </div>
-      <p className="mt-3 text-xs text-muted">Если сертификат не проходит проверку, запусти сервер с <code className="font-mono">--ca-file путь/к/ca.pem</code>.</p>
     </Section>
   );
 }
@@ -44,7 +54,7 @@ function GigaCodeForm({ status }: { status: Status }) {
   const [base, setBase] = useState(status.gigacode.base);
   const [token, setToken] = useState('');
   const save = useStatusMutation(({ clear }: { clear: boolean }) => api.setGigacode(base, clear ? undefined : token, clear));
-  useEffect(() => setBase(status.gigacode.base), [status.gigacode.base]);
+  useEffect(() => { setBase(status.gigacode.base); }, [status.gigacode.base]);
   return (
     <Section title="GigaCode" sub={<>OpenAI-совместимый адрес. Рекомендуемый запуск: <code className="font-mono">--approval-mode plan --api-permission reject</code>. Токен хранится только в памяти.</>}>
       <form className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end" onSubmit={(e) => { e.preventDefault(); save.mutate({ clear: false }, { onSuccess: () => setToken('') }); }}>
@@ -122,7 +132,7 @@ export function SettingsScreen() {
       <Loaded query={status} heights={[200, 160, 200]}>
         {(s) => (
           <div className="grid max-w-4xl gap-3">
-            <TrackerForm key={s.tracker.origin} status={s} />
+            <TrackerForm key={`${s.tracker.origin}|${s.tracker.caFile ?? ""}`} status={s} />
             <CookieCard status={s} compact />
             <GigaCodeForm status={s} />
             <Prompts />

@@ -177,3 +177,29 @@ def test_prompts_crud(tmp_path):
     assert client.put("/api/prompts", json={"name": "A", "body": "c"}, headers=H).status_code == 409
     names = [p["name"] for p in client.put("/api/prompts", json={"name": "B", "body": "c", "original": "A"}, headers=H).json()]
     assert "B" in names and "A" not in names
+
+
+def test_ca_file_saved_and_restored(tmp_path):
+    import certifi
+    bad = tmp_path / "bad.pem"
+    bad.write_text("not a cert")
+    client = make(tmp_path)
+    body = {"origin": "https://t.example", "tenant": "sber"}
+    assert client.put("/api/tracker", json={**body, "caFile": "relative.pem"}, headers=H).status_code == 400
+    assert client.put("/api/tracker", json={**body, "caFile": str(tmp_path / "missing.pem")}, headers=H).status_code == 400
+    assert client.put("/api/tracker", json={**body, "caFile": str(bad)}, headers=H).status_code == 400
+    status = client.put("/api/tracker", json={**body, "caFile": certifi.where()}, headers=H).json()
+    assert status["tracker"]["caFile"] == certifi.where()
+    # После перезапуска путь берётся из базы.
+    restored = make(tmp_path).get("/api/status").json()["tracker"]
+    assert restored["caFile"] == certifi.where() and restored["tenant"] == "sber" and restored["caError"] is None
+
+
+def test_missing_saved_ca_does_not_break_startup(tmp_path):
+    import certifi, shutil
+    pem = tmp_path / "ca.pem"
+    shutil.copy(certifi.where(), pem)
+    make(tmp_path).put("/api/tracker", json={"origin": "https://t.example", "caFile": str(pem)}, headers=H)
+    pem.unlink()
+    tracker = make(tmp_path).get("/api/status").json()["tracker"]
+    assert tracker["caFile"] is None and "не найден" in tracker["caError"]

@@ -22,7 +22,7 @@ export interface Task {
 
 export interface Status {
   mode: 'demo' | 'live';
-  tracker: { origin: string; tenant: string; hasCookie: boolean };
+  tracker: { origin: string; tenant: string; hasCookie: boolean; caFile: string | null; caError: string | null };
   demoRelease: string | null;
   gigacode: { base: string; hasToken: boolean };
 }
@@ -78,7 +78,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 export const api = {
   status: () => request<Status>('GET', '/api/status'),
-  setTracker: (origin: string, tenant: string) => request<Status>('PUT', '/api/tracker', { origin, tenant }),
+  setTracker: (origin: string, tenant: string, caFile: string) => request<Status>('PUT', '/api/tracker', { origin, tenant, caFile }),
   useDemo: () => request<Status>('DELETE', '/api/tracker'),
   setCookie: (cookie: string) => request<Status>('PUT', '/api/tracker/cookie', { cookie }),
   clearCookie: () => request<Status>('DELETE', '/api/tracker/cookie'),

@@ -16,7 +16,7 @@ from .compare import compare
 from .demo import DEMO_RELEASE, DemoTracker
 from .journal import Journal
 from .parsing import KEY, ParseError, load_release
-from .sbertrack import SberTrackClient, TrackerError, Unauthorized
+from .sbertrack import SberTrackClient, TrackerError, Unauthorized, check_ca_file
 from .store import Store
 
 WEB_DIST = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
@@ -47,6 +47,7 @@ class State:
     analyzer: Analyzer
     tracker: SberTrackClient | DemoTracker | None = None
     gigacode_token: str | None = None
+    ca_error: str | None = None
     lock: Lock = field(default_factory=Lock)
 
     @property
@@ -60,6 +61,7 @@ class State:
 class TrackerIn(BaseModel):
     origin: str = Field(max_length=300)
     tenant: str = Field(default="default", max_length=100)
+    caFile: str | None = Field(default=None, max_length=1000)
 
 
 class CookieIn(BaseModel):
@@ -109,16 +111,30 @@ def create_app(config: Config) -> FastAPI:
         state.tracker = DemoTracker(journal)
         seed_demo(state)
 
-    def use_tracker(origin: str, tenant: str) -> None:
-        state.tracker = SberTrackClient(origin, tenant, journal=journal, ca_file=config.ca_file,
+    def use_tracker(origin: str, tenant: str, ca_file: str | None) -> None:
+        state.tracker = SberTrackClient(origin, tenant, journal=journal, ca_file=ca_file,
                                         transport=config.tracker_transport)
+        state.ca_error = None
+
+    def start_tracker(origin: str, tenant: str, ca_file: str | None) -> None:
+        """При запуске битый путь к CA не мешает открыть интерфейс: ошибка видна в настройках."""
+        ca_error = None
+        if ca_file:
+            try:
+                ca_file = check_ca_file(ca_file)
+            except ValueError as error:
+                ca_file, ca_error = None, str(error)
+                journal.add("Приложение", f"Сертификат не подключён: {error}", failed=True)
+        use_tracker(origin, tenant, ca_file)
+        state.ca_error = ca_error
 
     journal.add("Приложение", "TrueTrack запущен")
     saved = store.get_setting("tracker")
+    saved_ca = (saved or {}).get("caFile")
     if config.origin:
-        use_tracker(config.origin, config.tenant)
+        start_tracker(config.origin, config.tenant, config.ca_file or saved_ca)
     elif saved:
-        use_tracker(saved["origin"], saved["tenant"])
+        start_tracker(saved["origin"], saved["tenant"], config.ca_file or saved_ca)
     else:
         use_demo()
     journal.add("Приложение", "Деморежим" if state.demo else f"Подключение: {state.tracker.origin}")
@@ -148,7 +164,8 @@ def create_app(config: Config) -> FastAPI:
         tracker = state.tracker
         return {
             "mode": "demo" if state.demo else "live",
-            "tracker": {"origin": tracker.origin, "tenant": tracker.tenant, "hasCookie": bool(tracker.cookie)},
+            "tracker": {"origin": tracker.origin, "tenant": tracker.tenant, "hasCookie": bool(tracker.cookie),
+                        "caFile": getattr(tracker, "ca_file", None), "caError": state.ca_error},
             "demoRelease": DEMO_RELEASE if state.demo else None,
             "gigacode": {"base": store.get_setting("gigacode_base", DEFAULT_BASE), "hasToken": bool(state.gigacode_token)},
         }
@@ -160,12 +177,15 @@ def create_app(config: Config) -> FastAPI:
     @app.put("/api/tracker")
     def put_tracker(body: TrackerIn):
         with state.lock:
+            ca_file = (body.caFile or "").strip() or None
             try:
-                use_tracker(body.origin, body.tenant)
+                use_tracker(body.origin, body.tenant, ca_file)
             except ValueError as error:
                 raise ApiError(400, str(error)) from None
-            store.set_setting("tracker", {"origin": state.tracker.origin, "tenant": state.tracker.tenant})
-            journal.add("Приложение", f"Подключение: {state.tracker.origin} · tenant {state.tracker.tenant}")
+            tracker = state.tracker
+            store.set_setting("tracker", {"origin": tracker.origin, "tenant": tracker.tenant, "caFile": tracker.ca_file})
+            journal.add("Приложение", f"Подключение: {tracker.origin} · tenant {tracker.tenant}"
+                        + (f" · CA {tracker.ca_file}" if tracker.ca_file else ""))
         return status()
 
     @app.delete("/api/tracker")

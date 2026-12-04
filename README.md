@@ -26,7 +26,7 @@ python3 -m venv .venv
 .venv/bin/python -m truetrack --origin https://tracker.example --tenant default [--ca-file ca.pem]
 ```
 
-Адрес можно задать и в «Настройках» — он сохранится. Cookie вставляется в интерфейсе
+Адрес, tenant и путь к PEM-файлу корпоративного CA можно задать в «Настройках» — они сохранятся в базе. `--ca-file` при запуске важнее сохранённого пути. Cookie вставляется в интерфейсе
 (DevTools → Network → успешный запрос к API → Request Headers → Cookie) и хранится только в памяти.
 HTTP 401 сбрасывает Cookie. Токен GigaCode тоже хранится только в памяти.
 

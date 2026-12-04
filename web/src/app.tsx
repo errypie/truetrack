@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from 'react';
+import { ErrorBoundary } from './error-boundary';
 import { GearIcon, LayersIcon, PulseIcon, SparkIcon } from './icons';
 import { useReleases, useStatus } from './lib/queries';
 import { href, useRoute } from './lib/router';
@@ -116,13 +117,13 @@ export function Shell({ children }: { children: ReactNode }) {
   const { path } = useRoute();
   const active = activeSection(path);
   const screen = path.join('/');
-  useEffect(() => window.scrollTo(0, 0), [screen]);
+  useEffect(() => { window.scrollTo(0, 0); }, [screen]);
   return (
     <div className="flex min-h-dvh">
       <Sidebar active={active} />
       <div className="min-w-0 flex-1">
         <header className="flex items-center justify-between px-4 pt-4 lg:hidden"><Logo /></header>
-        <main className="mx-auto w-full max-w-[1440px] px-4 pt-5 pb-28 sm:px-6 lg:px-10 lg:pt-8 lg:pb-12">{children}</main>
+        <main className="mx-auto w-full max-w-[1440px] px-4 pt-5 pb-28 sm:px-6 lg:px-10 lg:pt-8 lg:pb-12"><ErrorBoundary key={screen}>{children}</ErrorBoundary></main>
       </div>
       <TabBar active={active} />
     </div>
