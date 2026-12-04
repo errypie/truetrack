@@ -15,9 +15,9 @@ export const useCompare = (base: number | null, target: number | null) =>
   useQuery({ queryKey: ['compare', base, target], queryFn: () => api.compare(base!, target!), enabled: base !== null && target !== null, staleTime: Infinity });
 export const usePrompts = () => useQuery({ queryKey: ['prompts'], queryFn: api.prompts });
 export const useRuns = (poll = false) =>
-  useQuery({ queryKey: ['runs'], queryFn: api.runs, refetchInterval: (q) => (poll || q.state.data?.some((r) => r.state === 'running') ? 3000 : false) });
+  useQuery({ queryKey: ['runs'], queryFn: api.runs, refetchInterval: (q) => (poll || q.state.data?.some((r) => r.state === 'running') ? 2000 : false) });
 export const useRun = (id: number) =>
-  useQuery({ queryKey: ['run', id], queryFn: () => api.run(id), refetchInterval: (q) => (q.state.data?.state === 'running' ? 3000 : false) });
+  useQuery({ queryKey: ['run', id], queryFn: () => api.run(id), refetchInterval: (q) => (q.state.data?.active || q.state.data?.state === 'running' ? 2000 : false) });
 
 /** После смены подключения сбрасываем всё, что зависит от него. */
 export function useStatusMutation<A>(fn: (arg: A) => Promise<unknown>) {

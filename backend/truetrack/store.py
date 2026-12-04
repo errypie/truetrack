@@ -25,15 +25,29 @@ CREATE TABLE IF NOT EXISTS runs (
   total INTEGER NOT NULL,
   state TEXT NOT NULL,
   error TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  keys TEXT,
+  prompt_body TEXT
 );
 CREATE TABLE IF NOT EXISTS answers (
   run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   task_key TEXT NOT NULL,
   answer TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'done',
+  result TEXT,
+  error TEXT,
   PRIMARY KEY (run_id, task_key)
 );
 """
+
+# Колонки, добавленные после первой версии схемы: старые базы догоняются ALTER TABLE.
+MIGRATIONS = (
+    ("runs", "keys", "TEXT"),
+    ("runs", "prompt_body", "TEXT"),
+    ("answers", "status", "TEXT NOT NULL DEFAULT 'done'"),
+    ("answers", "result", "TEXT"),
+    ("answers", "error", "TEXT"),
+)
 
 DEFAULT_PROMPT = ("Обзор безопасности",
                   "Оцени задачу по описанию. Назови затронутые данные и права доступа, возможные риски, "
@@ -50,8 +64,12 @@ class Store:
         self.path = path
         with self.db() as db:
             db.executescript(SCHEMA)
+            for table, column, ddl in MIGRATIONS:
+                if column not in {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             db.execute("INSERT OR IGNORE INTO prompts VALUES (?, ?)", DEFAULT_PROMPT)
-            db.execute("UPDATE runs SET state='failed', error='Прерван перезапуском' WHERE state='running'")
+            db.execute("UPDATE runs SET state='paused', error='Прерван перезапуском TrueTrack. Можно продолжить.' "
+                       "WHERE state='running'")
 
     @contextmanager
     def db(self):
@@ -134,21 +152,33 @@ class Store:
             db.execute("DELETE FROM prompts WHERE name=?", (name,))
 
     # Анализ
-    def create_run(self, snapshot_id: int, prompt: str, total: int) -> int:
+    def create_run(self, snapshot_id: int, prompt: str, prompt_body: str, keys: list[str]) -> int:
         with self.db() as db:
-            return db.execute("INSERT INTO runs(snapshot_id, prompt, total, state, created_at) VALUES (?,?,?,?,?)",
-                              (snapshot_id, prompt, total, "running", now())).lastrowid
+            return db.execute(
+                "INSERT INTO runs(snapshot_id, prompt, total, state, created_at, keys, prompt_body) VALUES (?,?,?,?,?,?,?)",
+                (snapshot_id, prompt, len(keys), "running", now(), json.dumps(keys), prompt_body)).lastrowid
 
-    def add_answer(self, run_id: int, key: str, answer: str) -> None:
+    def save_answer(self, run_id: int, key: str, *, raw: str, result: dict | None = None, error: str | None = None) -> None:
         with self.db() as db:
-            db.execute("INSERT OR REPLACE INTO answers VALUES (?,?,?)", (run_id, key, answer))
+            db.execute("INSERT OR REPLACE INTO answers(run_id, task_key, answer, status, result, error) VALUES (?,?,?,?,?,?)",
+                       (run_id, key, raw, "error" if error else "done",
+                        json.dumps(result, ensure_ascii=False) if result else None, error))
 
-    def finish_run(self, run_id: int, state: str, error: str | None = None) -> None:
+    def set_run_state(self, run_id: int, state: str, error: str | None = None) -> None:
         with self.db() as db:
             db.execute("UPDATE runs SET state=?, error=? WHERE id=?", (state, error, run_id))
 
+    def run_plan(self, run_id: int) -> tuple[list[str] | None, str | None, set[str]]:
+        """Ключи запуска, текст промпта и ключи уже успешно разобранных карточек."""
+        with self.db() as db:
+            row = db.execute("SELECT keys, prompt_body FROM runs WHERE id=?", (run_id,)).fetchone()
+            done = {r["task_key"] for r in db.execute("SELECT task_key FROM answers WHERE run_id=? AND status='done'", (run_id,))}
+        return (json.loads(row["keys"]) if row["keys"] else None), row["prompt_body"], done
+
     def runs(self, origin: str, tenant: str, run_id: int | None = None) -> list[dict]:
-        query = ("SELECT r.*, s.release, (SELECT count(*) FROM answers a WHERE a.run_id=r.id) AS done "
+        query = ("SELECT r.*, s.release, "
+                 "(SELECT count(*) FROM answers a WHERE a.run_id=r.id AND a.status='done') AS done, "
+                 "(SELECT count(*) FROM answers a WHERE a.run_id=r.id AND a.status='error') AS errors "
                  "FROM runs r JOIN snapshots s ON s.id=r.snapshot_id WHERE s.origin=? AND s.tenant=?")
         params: tuple = (origin, tenant)
         if run_id is not None:
@@ -156,11 +186,16 @@ class Store:
             params += (run_id,)
         with self.db() as db:
             rows = db.execute(query + " ORDER BY r.id DESC", params).fetchall()
+            severity = {}
+            for r in db.execute("SELECT run_id, json_extract(result, '$.severity') AS sev, count(*) AS n FROM answers "
+                                "WHERE status='done' AND result IS NOT NULL GROUP BY run_id, sev"):
+                severity.setdefault(r["run_id"], {})[r["sev"]] = r["n"]
         return [{"id": r["id"], "snapshotId": r["snapshot_id"], "release": r["release"], "prompt": r["prompt"],
-                 "total": r["total"], "done": r["done"], "state": r["state"], "error": r["error"],
-                 "createdAt": r["created_at"]} for r in rows]
+                 "total": r["total"], "done": r["done"], "errors": r["errors"], "state": r["state"], "error": r["error"],
+                 "createdAt": r["created_at"], "severity": severity.get(r["id"], {})} for r in rows]
 
     def answers(self, run_id: int) -> list[dict]:
         with self.db() as db:
-            return [{"key": r["task_key"], "answer": r["answer"]}
-                    for r in db.execute("SELECT * FROM answers WHERE run_id=? ORDER BY rowid", (run_id,))]
+            rows = db.execute("SELECT * FROM answers WHERE run_id=? ORDER BY rowid", (run_id,)).fetchall()
+        return [{"key": r["task_key"], "status": r["status"], "raw": r["answer"], "error": r["error"],
+                 "result": json.loads(r["result"]) if r["result"] else None} for r in rows]

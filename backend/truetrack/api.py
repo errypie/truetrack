@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .analysis import DEFAULT_BASE, Analyzer, normalize_base
+from .analysis import DEFAULT_BASE, SERVICE_RETRY_DELAYS, Analyzer, normalize_base
 from .compare import compare
 from .demo import DEMO_RELEASE, DemoTracker
 from .journal import Journal
@@ -37,6 +37,7 @@ class Config:
     web_dist: Path | None = WEB_DIST
     tracker_transport: httpx.BaseTransport | None = None
     gigacode_transport: httpx.BaseTransport | None = None
+    gigacode_retry_delays: tuple[float, ...] = SERVICE_RETRY_DELAYS
 
 
 @dataclass
@@ -105,7 +106,7 @@ def seed_demo(state: State) -> None:
 def create_app(config: Config) -> FastAPI:
     journal = Journal()
     store = Store(config.home / "truetrack.sqlite3")
-    state = State(config, store, journal, Analyzer(store, journal, config.gigacode_transport))
+    state = State(config, store, journal, Analyzer(store, journal, config.gigacode_transport, config.gigacode_retry_delays))
 
     def use_demo() -> None:
         state.tracker = DemoTracker(journal)
@@ -304,6 +305,20 @@ def create_app(config: Config) -> FastAPI:
             state.gigacode_token = body.token.strip()
         return status()
 
+    def get_run(run_id: int) -> dict:
+        # Флаг читаем раньше базы: анализатор пишет итог до снятия флага, поэтому неактивный запуск
+        # никогда не покажется в состоянии «Идёт».
+        active = state.analyzer.is_running(run_id)
+        found = store.runs(*state.scope(), run_id=run_id)
+        if not found:
+            raise ApiError(404, "Запуск не найден.")
+        return {**found[0], "active": active}
+
+    def launch(run_id: int, tasks: list[dict], prompt_body: str) -> None:
+        base = store.get_setting("gigacode_base", DEFAULT_BASE)
+        if not state.analyzer.start(run_id, tasks, base, state.gigacode_token, prompt_body):
+            raise ApiError(409, "Этот запуск уже идёт.")
+
     @app.post("/api/runs")
     def start_run(body: RunIn):
         snapshot = get_snapshot(body.snapshotId)
@@ -313,10 +328,38 @@ def create_app(config: Config) -> FastAPI:
         tasks = [t for t in snapshot["tasks"] if not t["missing"] and (body.keys is None or t["key"] in body.keys)]
         if not tasks:
             raise ApiError(400, "Нет карточек для анализа.")
-        run_id = store.create_run(snapshot["id"], prompt["name"], len(tasks))
-        base = store.get_setting("gigacode_base", DEFAULT_BASE)
-        state.analyzer.start(run_id, tasks, base, state.gigacode_token, prompt["body"])
+        run_id = store.create_run(snapshot["id"], prompt["name"], prompt["body"], [t["key"] for t in tasks])
+        launch(run_id, tasks, prompt["body"])
         return {"runId": run_id}
+
+    @app.post("/api/runs/{run_id}/resume")
+    def resume_run(run_id: int):
+        """Досылает только карточки без успешного ответа: неразобранные и с ошибкой."""
+        run = get_run(run_id)
+        if run["active"]:
+            raise ApiError(409, "Этот запуск уже идёт.")
+        snapshot = get_snapshot(run["snapshotId"])
+        keys, prompt_body, done = store.run_plan(run_id)
+        if prompt_body is None:  # запуск из прошлой версии: промпт берём по имени
+            prompt_body = next((p["body"] for p in store.prompts() if p["name"] == run["prompt"]), None)
+            if prompt_body is None:
+                raise ApiError(400, f"Промпт «{run['prompt']}» удалён — продолжить нельзя. Запусти анализ заново.")
+        wanted = set(keys) if keys is not None else None
+        tasks = [t for t in snapshot["tasks"]
+                 if not t["missing"] and t["key"] not in done and (wanted is None or t["key"] in wanted)]
+        if not tasks:
+            store.set_run_state(run_id, "done")
+            raise ApiError(400, "Все карточки этого запуска уже разобраны.")
+        journal.add("GigaCode", f"Анализ #{run_id}: продолжение, осталось {len(tasks)}")
+        launch(run_id, tasks, prompt_body)
+        return get_run(run_id)
+
+    @app.post("/api/runs/{run_id}/stop")
+    def stop_run(run_id: int):
+        get_run(run_id)
+        if not state.analyzer.stop(run_id):
+            raise ApiError(409, "Запуск сейчас не идёт.")
+        return {"ok": True}
 
     @app.get("/api/runs")
     def runs():
@@ -324,13 +367,13 @@ def create_app(config: Config) -> FastAPI:
 
     @app.get("/api/runs/{run_id}")
     def run(run_id: int):
-        found = store.runs(*state.scope(), run_id=run_id)
-        if not found:
-            raise ApiError(404, "Запуск не найден.")
-        snapshot = get_snapshot(found[0]["snapshotId"])
+        found = get_run(run_id)
+        snapshot = get_snapshot(found["snapshotId"])
         titles = {t["key"]: t["title"] for t in snapshot["tasks"]}
-        answers = [{**a, "title": titles.get(a["key"], "")} for a in store.answers(run_id)]
-        return {**found[0], "answers": answers}
+        keys, _, _ = store.run_plan(run_id)
+        order = {k: i for i, k in enumerate(keys or [])}
+        answers = sorted(store.answers(run_id), key=lambda a: order.get(a["key"], len(order)))
+        return {**found, "answers": [{**a, "title": titles.get(a["key"], "")} for a in answers]}
 
     @app.get("/api/journal")
     def journal_events(after: int = 0):

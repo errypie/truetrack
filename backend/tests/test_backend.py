@@ -1,4 +1,5 @@
 import json
+import re
 import time
 
 import httpx
@@ -152,23 +153,131 @@ def test_bad_cookie_and_origin(tmp_path):
     assert client.delete("/api/tracker", headers=H).json()["mode"] == "demo"
 
 
-def test_analysis_run(tmp_path):
-    def handler(request: httpx.Request):
-        assert request.headers["authorization"] == "Bearer tok"
-        return httpx.Response(200, json={"choices": [{"message": {"content": "Риски: нет"}}]})
+def wait_run(client, run_id):
+    for _ in range(200):
+        run = client.get(f"/api/runs/{run_id}").json()
+        if not run["active"]:
+            return run
+        time.sleep(0.02)
+    raise AssertionError("запуск не завершился")
 
-    client = make(tmp_path, gigacode_transport=httpx.MockTransport(handler))
+
+def completion(content):
+    return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+
+GOOD = {"severity": "high", "summary": "Риск утечки", "rationale": "Описание затрагивает права",
+        "risks": ["утечка"], "recommendations": ["проверить роли"], "questions": ["Кто владелец?"]}
+
+
+def start(client, keys):
     client.put("/api/gigacode", json={"base": "http://127.0.0.1:8765", "token": "tok"}, headers=H)
     snapshot_id = client.get("/api/releases").json()[0]["snapshots"][0]["id"]
-    run_id = client.post("/api/runs", json={"snapshotId": snapshot_id, "prompt": "Обзор безопасности",
-                                            "keys": ["DEMO-101", "DEMO-102"]}, headers=H).json()["runId"]
-    for _ in range(50):
-        run = client.get(f"/api/runs/{run_id}").json()
-        if run["state"] != "running":
-            break
-        time.sleep(0.05)
-    assert run["state"] == "done" and len(run["answers"]) == 2
+    return client.post("/api/runs", json={"snapshotId": snapshot_id, "prompt": "Обзор безопасности", "keys": keys},
+                       headers=H).json()["runId"]
+
+
+def test_parse_result_contract():
+    from truetrack.analysis import CardError, parse_result
+    result = parse_result("```json\n" + json.dumps({**GOOD, "severity": "Mid", "questions": "Один вопрос"}) + "\n```")
+    assert result["severity"] == "medium" and result["questions"] == ["Один вопрос"]
+    with pytest.raises(CardError, match="severity"):
+        parse_result(json.dumps({**GOOD, "severity": "ужас"}))
+    with pytest.raises(CardError, match="rationale"):
+        parse_result(json.dumps({**GOOD, "rationale": ""}))
+    with pytest.raises(CardError, match="нет JSON"):
+        parse_result("Риски: нет")
+
+
+def test_analysis_run_contract_and_format_retry(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request):
+        assert request.headers["authorization"] == "Bearer tok"
+        body = json.loads(request.content)
+        calls.append(body)
+        assert "severity" in body["messages"][0]["content"] and "<<<CARD" in body["messages"][1]["content"]
+        # Первый ответ на DEMO-102 — не JSON: TrueTrack должен попросить исправить.
+        if "DEMO-102" in body["messages"][1]["content"] and len(body["messages"]) == 2:
+            return completion("Риски: нет")
+        return completion(json.dumps(GOOD, ensure_ascii=False))
+
+    client = make(tmp_path, gigacode_transport=httpx.MockTransport(handler), gigacode_retry_delays=())
+    run = wait_run(client, start(client, ["DEMO-101", "DEMO-102"]))
+    assert run["state"] == "done" and run["done"] == 2 and run["errors"] == 0
+    assert len(calls) == 3 and run["severity"] == {"high": 2}
+    assert run["answers"][0]["result"]["questions"] == ["Кто владелец?"]
     assert "tok" not in json.dumps(client.get("/api/journal").json())
+
+
+def test_bad_card_does_not_stop_run(tmp_path):
+    def handler(request: httpx.Request):
+        if "DEMO-101" in json.loads(request.content)["messages"][1]["content"]:
+            return completion("не json")
+        return completion(json.dumps(GOOD))
+
+    client = make(tmp_path, gigacode_transport=httpx.MockTransport(handler), gigacode_retry_delays=())
+    run = wait_run(client, start(client, ["DEMO-101", "DEMO-102", "DEMO-103"]))
+    assert run["state"] == "done" and run["done"] == 2 and run["errors"] == 1
+    failed = next(a for a in run["answers"] if a["status"] == "error")
+    assert failed["key"] == "DEMO-101" and failed["raw"] == "не json"
+
+
+def test_service_down_pauses_and_resume_continues(tmp_path):
+    seen, down = [], {"on": False, "tripped": False}
+
+    def handler(request: httpx.Request):
+        key = re.search(r"DEMO-\d+", json.loads(request.content)["messages"][1]["content"]).group(0)
+        if key == "DEMO-102" and not down["tripped"]:
+            down["on"] = down["tripped"] = True
+        if down["on"]:
+            seen.append(key)
+            return httpx.Response(502, json={"error": "Агент не запустился"})
+        seen.append(key)
+        return completion(json.dumps(GOOD))
+
+    client = make(tmp_path, gigacode_transport=httpx.MockTransport(handler), gigacode_retry_delays=(0, 0))
+    run_id = start(client, ["DEMO-101", "DEMO-102", "DEMO-103"])
+    run = wait_run(client, run_id)
+    assert run["state"] == "paused" and run["done"] == 1 and "Агент не запустился" in run["error"]
+    assert seen == ["DEMO-101", "DEMO-102", "DEMO-102", "DEMO-102"]
+    down["on"] = False
+    seen.clear()
+    assert client.post(f"/api/runs/{run_id}/resume", headers=H).status_code == 200
+    run = wait_run(client, run_id)
+    assert run["state"] == "done" and run["done"] == 3 and seen == ["DEMO-102", "DEMO-103"]
+    assert [a["key"] for a in run["answers"]] == ["DEMO-101", "DEMO-102", "DEMO-103"]
+    assert client.post(f"/api/runs/{run_id}/resume", headers=H).status_code == 400
+
+
+def test_stop_run(tmp_path):
+    from threading import Event
+    release = Event()
+
+    def handler(request: httpx.Request):
+        release.wait(2)
+        return completion(json.dumps(GOOD))
+
+    client = make(tmp_path, gigacode_transport=httpx.MockTransport(handler), gigacode_retry_delays=())
+    run_id = start(client, ["DEMO-101", "DEMO-102", "DEMO-103"])
+    assert client.post(f"/api/runs/{run_id}/stop", headers=H).status_code == 200
+    release.set()
+    run = wait_run(client, run_id)
+    assert run["state"] == "stopped" and run["done"] == 1
+
+
+def test_old_database_is_migrated(tmp_path):
+    import sqlite3
+    db = sqlite3.connect(tmp_path / "truetrack.sqlite3")
+    db.executescript("""
+      CREATE TABLE runs (id INTEGER PRIMARY KEY, snapshot_id INTEGER NOT NULL, prompt TEXT NOT NULL, total INTEGER NOT NULL,
+                         state TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL);
+      CREATE TABLE answers (run_id INTEGER NOT NULL, task_key TEXT NOT NULL, answer TEXT NOT NULL, PRIMARY KEY (run_id, task_key));
+    """)
+    db.close()
+    make(tmp_path)
+    columns = {r[1] for r in sqlite3.connect(tmp_path / "truetrack.sqlite3").execute("PRAGMA table_info(answers)")}
+    assert {"status", "result", "error"} <= columns
 
 
 def test_prompts_crud(tmp_path):
@@ -203,3 +312,4 @@ def test_missing_saved_ca_does_not_break_startup(tmp_path):
     pem.unlink()
     tracker = make(tmp_path).get("/api/status").json()["tracker"]
     assert tracker["caFile"] is None and "не найден" in tracker["caError"]
+

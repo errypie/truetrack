@@ -31,7 +31,7 @@ export function AnalysisView({ snapshot, visible, filtered }: { snapshot: Snapsh
       <Card as="section" className="p-5">
         <h2 className="font-semibold">Отправить карточки в GigaCode</h2>
         <p className="mt-1 text-sm text-muted">
-          По одному запросу на карточку к {status?.gigacode.base ?? 'GigaCode'}. Ответы сохраняются по мере получения; при ошибке запуск останавливается.
+          По одному запросу на карточку к {status?.gigacode.base ?? 'GigaCode'}. Ответ — JSON с оценкой, обоснованием, рисками и вопросами команде. Ответы сохраняются сразу; карточка с ошибкой не останавливает запуск, а если GigaCode недоступен — запуск встаёт на паузу и его можно продолжить с того же места.
         </p>
         <div className="mt-5 space-y-4">
           <Field label="Промпт" hint={<>Редактировать промпты — в <a className="text-accent" href="#/settings">настройках</a>.</>}>

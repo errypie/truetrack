@@ -44,11 +44,19 @@ export interface Comparison {
   changed: { key: string; title: string; changes: Partial<Record<'status' | 'assignee' | 'title' | 'priority' | 'kind', [string, string]>> }[];
 }
 export interface Prompt { name: string; body: string }
+export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
+export type RunState = 'running' | 'done' | 'paused' | 'stopped' | 'failed';
 export interface Run {
-  id: number; snapshotId: number; release: string; prompt: string; total: number; done: number;
-  state: 'running' | 'done' | 'failed'; error: string | null; createdAt: string;
+  id: number; snapshotId: number; release: string; prompt: string; total: number; done: number; errors: number;
+  state: RunState; error: string | null; createdAt: string; severity: Partial<Record<Severity, number>>;
 }
-export interface RunReport extends Run { answers: { key: string; title: string; answer: string }[] }
+export interface Assessment {
+  severity: Severity; summary: string; rationale: string; risks: string[]; recommendations: string[]; questions: string[];
+}
+export interface Answer {
+  key: string; title: string; status: 'done' | 'error'; raw: string; error: string | null; result: Assessment | null;
+}
+export interface RunReport extends Run { active: boolean; answers: Answer[] }
 export interface JournalEvent {
   id: number; time: string; source: string; message: string; body: string | null; note: string | null; failed: boolean;
 }
@@ -97,6 +105,8 @@ export const api = {
     request<{ runId: number }>('POST', '/api/runs', { snapshotId, prompt, keys }),
   runs: () => request<Run[]>('GET', '/api/runs'),
   run: (id: number) => request<RunReport>('GET', `/api/runs/${id}`),
+  resumeRun: (id: number) => request<RunReport>('POST', `/api/runs/${id}/resume`),
+  stopRun: (id: number) => request<unknown>('POST', `/api/runs/${id}/stop`),
   journal: (after: number) => request<JournalEvent[]>('GET', `/api/journal?after=${after}`),
 };
 
