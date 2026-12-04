@@ -404,3 +404,112 @@ def test_insights_show_latest_analysis(tmp_path):
     snapshot_id = client.get("/api/releases").json()[0]["snapshots"][0]["id"]
     analysis = client.get(f"/api/snapshots/{snapshot_id}/insights").json()["analysis"]
     assert analysis["DEMO-101"]["severity"] == "high" and analysis["DEMO-101"]["runId"]
+
+
+# --- Jira ---------------------------------------------------------------------
+
+from truetrack.jira import normalize_base as jira_base, wiki_to_text  # noqa: E402
+
+
+def jira_issue(key, summary="Заголовок", description="h3. Требования\n* пункт\n[Дока|https://wiki.example/x]"):
+    return {"key": key, "fields": {
+        "summary": summary, "issuetype": {"name": "Story"},
+        "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+        "assignee": {"displayName": "Анна"}, "description": description, "fixVersions": [{"name": "2026.12"}],
+        "issuelinks": [{"type": {"inward": "is blocked by", "outward": "blocks"},
+                        "inwardIssue": {"key": "SEC-1", "fields": {"summary": "Ревью ИБ", "status": {"name": "Open"}}}}],
+        "comment": {"total": 7, "comments": [{"author": {"displayName": f"A{i}"}, "body": f"c{i}"} for i in range(7)]},
+    }}
+
+
+def jira_transport(seen, *, existing=None, strict=False, status=200):
+    def handler(request: httpx.Request):
+        seen.append(request)
+        if status != 200:
+            return httpx.Response(status, json={"errorMessages": ["nope"]})
+        path = request.url.path
+        if path.endswith("/myself"):
+            return httpx.Response(200, json={"name": "u1", "displayName": "Пётр"})
+        if path.endswith("/search"):
+            jql = request.url.params["jql"]
+            if jql.startswith("key in"):
+                keys = jql[jql.index("(") + 1:-1].split(",")
+                if strict and any(k not in existing for k in keys):
+                    return httpx.Response(400, json={"errorMessages": ["An issue with key does not exist"]})
+                found = [jira_issue(k) for k in keys if existing is None or k in existing]
+            else:
+                found = [jira_issue("JRA-9001", "Только в Jira"), jira_issue("JRA-2102")]
+            return httpx.Response(200, json={"total": len(found), "issues": found})
+        if "/issue/" in path:
+            key = path.rsplit("/", 1)[1]
+            return httpx.Response(200, json=jira_issue(key)) if key in existing else httpx.Response(404, json={})
+        return httpx.Response(404)
+    return httpx.MockTransport(handler)
+
+
+def test_jira_base_and_wiki():
+    assert jira_base("https://jira.example/jira/browse/ABC-1") == "https://jira.example/jira"
+    assert jira_base("https://jira.example/") == "https://jira.example"
+    with pytest.raises(ValueError):
+        jira_base("http://jira.example")
+    text = wiki_to_text("h3. Требования\n* один\n# два\n[Дока|https://x.example/a] и [https://y.example]\n{noformat}\nкод\n{noformat}")
+    assert text.splitlines()[:3] == ["Требования:", "- один", "- два"]
+    assert "Дока (https://x.example/a) и https://y.example" in text and "{noformat}" not in text
+
+
+def test_jira_demo_works_without_settings(tmp_path):
+    client = make(tmp_path)
+    assert client.get("/api/status").json()["jira"]["demo"] is True
+    snap = demo42(client)["snapshots"][0]["id"]
+    view = client.get(f"/api/snapshots/{snap}/jira").json()
+    assert view["enabled"] and view["keys"] and view["issues"] == {}
+    view = client.post(f"/api/snapshots/{snap}/jira", headers=H).json()
+    issue = view["issues"][view["keys"][0]]
+    assert issue["summary"] and issue["url"].startswith("https://jira.demo") and "Требования ИБ:" in issue["description"]
+
+
+def test_jira_refresh_with_token_from_env_file(tmp_path):
+    seen = []
+    (tmp_path / ".env").write_text("# jira\nTRUETRACK_JIRA_TOKEN='secret-pat-123'\n")
+    client = make(tmp_path, jira_transport=jira_transport(seen))
+    r = client.put("/api/jira", json={"base": "https://jira.example/", "releaseJql": 'fixVersion = "{release}"'}, headers=H)
+    assert r.json()["jira"] == {"base": "https://jira.example", "baseFromEnv": False, "caFile": None,
+                                "releaseJql": 'fixVersion = "{release}"', "hasToken": True, "tokenSource": "env", "demo": False}
+    snap = demo42(client)["snapshots"][0]["id"]
+    view = client.post(f"/api/snapshots/{snap}/jira", headers=H).json()
+    assert all(req.headers["authorization"] == "Bearer secret-pat-123" for req in seen)
+    issue = view["issues"][view["keys"][0]]
+    assert issue["status"] == "In Progress" and issue["links"][0] == {"key": "SEC-1", "label": "is blocked by", "summary": "Ревью ИБ", "status": "Open", "type": ""}
+    assert len(issue["comments"]) == 5 and issue["commentCount"] == 7
+    assert view["release"]["jql"] == 'fixVersion = "DEMO-42"' and "JRA-9001" in view["issues"]
+    assert any('fixVersion = "DEMO-42"' == req.url.params.get("jql") for req in seen)
+    # кэш переживает перезапуск, токен в журнал не попадает
+    again = make(tmp_path, jira_transport=jira_transport([]))
+    assert again.get(f"/api/snapshots/{snap}/jira").json()["issues"][view["keys"][0]]["summary"] == "Заголовок"
+    assert "secret-pat-123" not in json.dumps(client.get("/api/journal").json())
+
+
+def test_jira_missing_keys_and_strict_fallback(tmp_path):
+    seen = []
+    client = make(tmp_path)
+    snap = demo42(client)["snapshots"][0]["id"]
+    keys = client.get(f"/api/snapshots/{snap}/jira").json()["keys"]
+    client = make(tmp_path, jira_transport=jira_transport(seen, existing={keys[0]}, strict=True))
+    client.put("/api/jira", json={"base": "https://jira.example", "token": "pat-xyz-000"}, headers=H)
+    view = client.post(f"/api/snapshots/{snap}/jira", headers=H).json()
+    assert view["issues"][keys[0]]["missing"] is False and view["issues"][keys[1]]["missing"] is True
+    assert view["release"] is None
+
+
+def test_jira_errors(tmp_path):
+    client = make(tmp_path, jira_transport=jira_transport([], status=401))
+    snap = demo42(client)["snapshots"][0]["id"]
+    assert client.put("/api/jira", json={"base": "https://jira.example", "releaseJql": "project = X"}, headers=H).status_code == 400
+    client.put("/api/jira", json={"base": "https://jira.example"}, headers=H)
+    assert "токена Jira" in client.post(f"/api/snapshots/{snap}/jira", headers=H).json()["error"]["message"]
+    client.put("/api/jira", json={"base": "https://jira.example", "token": "pat-xyz-000"}, headers=H)
+    r = client.post("/api/jira/check", headers=H)
+    assert r.status_code == 401 and client.get("/api/status").json()["jira"]["hasToken"] is False
+    ok = make(tmp_path, jira_transport=jira_transport([]))
+    ok.put("/api/jira", json={"base": "https://jira.example", "token": "pat-xyz-000"}, headers=H)
+    assert ok.post("/api/jira/check", headers=H).json()["user"] == "Пётр"

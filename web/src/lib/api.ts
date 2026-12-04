@@ -29,6 +29,23 @@ export interface Status {
   tracker: { origin: string; tenant: string; hasCookie: boolean; caFile: string | null; caError: string | null };
   demoRelease: string | null;
   gigacode: { base: string; hasToken: boolean };
+  jira: JiraStatus;
+}
+export interface JiraStatus {
+  base: string | null; baseFromEnv: boolean; caFile: string | null; releaseJql: string;
+  hasToken: boolean; tokenSource: 'memory' | 'env' | null; demo: boolean;
+}
+export interface JiraIssue {
+  key: string; url: string; missing: boolean; fetchedAt?: string;
+  summary?: string; type?: string; status?: string; statusCategory?: string; priority?: string;
+  assignee?: string; reporter?: string; created?: string; updated?: string; resolution?: string;
+  fixVersions?: string[]; labels?: string[]; components?: string[]; description?: string;
+  links?: { key: string; label: string; summary: string; status: string; type: string }[];
+  comments?: { author: string; created: string; body: string }[]; commentCount?: number;
+}
+export interface JiraView {
+  enabled: boolean; demo: boolean; base: string | null; keys: string[];
+  issues: Record<string, JiraIssue>; release: { jql: string; keys: string[]; fetchedAt: string } | null;
 }
 
 export interface SnapshotInfo { id: number; fetchedAt: string; total: number; done: number; defects: number }
@@ -123,6 +140,10 @@ export const api = {
   stopSummaries: () => request<unknown>('POST', '/api/summaries/stop'),
   resumeRun: (id: number) => request<RunReport>('POST', `/api/runs/${id}/resume`),
   stopRun: (id: number) => request<unknown>('POST', `/api/runs/${id}/stop`),
+  setJira: (p: { base: string; caFile: string; releaseJql: string; token?: string; clearToken?: boolean }) => request<Status>('PUT', '/api/jira', p),
+  checkJira: () => request<{ user: string; base: string }>('POST', '/api/jira/check'),
+  jira: (snapshotId: number) => request<JiraView>('GET', `/api/snapshots/${snapshotId}/jira`),
+  refreshJira: (snapshotId: number) => request<JiraView>('POST', `/api/snapshots/${snapshotId}/jira`),
   journal: (after: number) => request<JournalEvent[]>('GET', `/api/journal?after=${after}`),
 };
 

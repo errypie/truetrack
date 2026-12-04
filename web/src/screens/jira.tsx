@@ -1,0 +1,231 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useState } from 'react';
+import { ChevronDown, ExternalIcon, RefreshIcon } from '../icons';
+import { api, errorText, type JiraIssue, type JiraView, type StatusGroup, type Task } from '../lib/api';
+import { href } from '../lib/router';
+import { formatDate, formatWhen } from '../lib/tasks';
+import { CopyCode, RichText } from '../parts';
+import { Button, Chip, cx, Empty, Notice, StatusPill } from '../ui';
+
+export const jiraGroup = (issue: JiraIssue): StatusGroup =>
+  issue.statusCategory === 'new' ? 'todo' : issue.statusCategory === 'indeterminate' ? 'progress' : issue.statusCategory === 'done' ? 'done' : 'other';
+
+/** Обновление карточек Jira по снимку; ответ сразу кладём в кэш запроса. */
+export function useRefreshJira(snapshotId: number) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.refreshJira(snapshotId),
+    onSuccess: (data) => {
+      client.setQueryData(['jira', snapshotId], data);
+      void client.invalidateQueries({ queryKey: ['status'] });
+    },
+  });
+}
+
+const lastFetch = (view: JiraView) =>
+  Object.values(view.issues).map((i) => i.fetchedAt ?? '').sort().at(-1) || view.release?.fetchedAt || '';
+
+/** Полоса над списком и доской: сколько задач Jira подтянуто и кнопка обновления. */
+export function JiraBar({ snapshotId, view }: { snapshotId: number; view: JiraView | undefined }) {
+  const refresh = useRefreshJira(snapshotId);
+  if (!view) return null;
+  if (!view.enabled) {
+    if (!view.keys.length) return null;
+    return (
+      <p className="mb-4 rounded-card bg-card px-4 py-3 text-sm text-muted">
+        В задачах {view.keys.length} ссылок на Jira. <a className="text-accent" href={href('/settings')}>Подключи Jira в настройках</a>, чтобы видеть их карточки.
+      </p>
+    );
+  }
+  const loaded = view.keys.filter((k) => view.issues[k] && !view.issues[k].missing).length;
+  const stamp = lastFetch(view);
+  return (
+    <div className="mb-4 rounded-card bg-card px-4 py-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+        <span><span className="font-medium">Jira</span>{view.demo && <span className="text-muted"> · демо</span>}</span>
+        <span className="text-muted">связанных {loaded} из {view.keys.length}{view.release ? ` · по JQL ${view.release.keys.length}` : ''}</span>
+        {stamp && <span className="text-muted">обновлено {formatWhen(stamp)}</span>}
+        <Button kind="plain" className="!min-h-9 sm:ml-auto" onClick={() => refresh.mutate()} busy={refresh.isPending}><RefreshIcon /> Обновить из Jira</Button>
+      </div>
+      {refresh.isError && <div className="mt-2"><Notice>{errorText(refresh.error)}</Notice></div>}
+    </div>
+  );
+}
+
+function Meta({ issue }: { issue: JiraIssue }) {
+  const rows: [string, string][] = [
+    ['Тип', issue.type ?? ''], ['Исполнитель', issue.assignee ?? ''], ['Автор', issue.reporter ?? ''], ['Приоритет', issue.priority ?? ''],
+    ['Fix version', issue.fixVersions?.join(', ') ?? ''], ['Компоненты', issue.components?.join(', ') ?? ''],
+    ['Метки', issue.labels?.join(', ') ?? ''], ['Решение', issue.resolution ?? ''],
+    ['Обновлена', issue.updated ? formatDate(issue.updated) : ''],
+  ];
+  return (
+    <dl className="grid gap-x-4 gap-y-1 text-[13px] sm:grid-cols-2">
+      {rows.filter(([, v]) => v).map(([k, v]) => (
+        <div key={k} className="flex gap-2"><dt className="w-24 shrink-0 text-muted">{k}</dt><dd className="min-w-0 break-words text-fill">{v}</dd></div>
+      ))}
+    </dl>
+  );
+}
+
+/** Карточка задачи Jira в панели СберТрека: суть, статус, описание, связи, последние комментарии. */
+export function JiraCard({ issue, known, onKey }: { issue: JiraIssue; known: Set<string>; onKey: (key: string) => void }) {
+  const [full, setFull] = useState(false);
+  const [comments, setComments] = useState(false);
+  if (issue.missing) {
+    return (
+      <div className="rounded-2xl bg-card p-4 text-sm">
+        <CopyCode value={issue.key} />
+        <p className="mt-1 text-muted">Jira не вернула эту задачу: ключа нет или у токена нет доступа.</p>
+      </div>
+    );
+  }
+  const long = (issue.description ?? '').split('\n').length > 8 || (issue.description ?? '').length > 600;
+  return (
+    <article className="rounded-2xl bg-card p-4" aria-label={`Jira ${issue.key}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <CopyCode value={issue.key} className="!text-text" />
+        <StatusPill group={jiraGroup(issue)} status={issue.status ?? ''} />
+        <a href={issue.url} target="_blank" rel="noopener noreferrer" className="ml-auto inline-flex items-center gap-1.5 text-[13px] text-accent hover:underline">
+          Открыть в Jira <ExternalIcon />
+        </a>
+      </div>
+      <h4 className="mt-2 text-[16px] leading-snug font-semibold">{issue.summary || 'Без названия'}</h4>
+      <div className="mt-3"><Meta issue={issue} /></div>
+      {issue.description && (
+        <div className="mt-3 border-t border-line pt-3">
+          <div className={cx('relative', long && !full && 'max-h-52 overflow-hidden')}>
+            <RichText text={issue.description} known={known} onKey={onKey} className="font-read text-[15px] leading-[1.7] text-text" />
+            {long && !full && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-card" aria-hidden="true" />}
+          </div>
+          {long && <button type="button" className="mt-1 text-[13px] text-accent" onClick={() => setFull(!full)}>{full ? 'Свернуть' : 'Показать полностью'}</button>}
+        </div>
+      )}
+      {!!issue.links?.length && (
+        <div className="mt-3 border-t border-line pt-3">
+          <h5 className="mb-1 text-xs font-semibold tracking-wide text-muted uppercase">Связи</h5>
+          <ul className="space-y-1 text-[13px]">
+            {issue.links.map((l, i) => (
+              <li key={`${l.key}-${i}`} className="flex flex-wrap items-center gap-x-2">
+                <span className="text-muted">{l.label}</span><CopyCode value={l.key} className="!px-1 !py-0" />
+                <span className="min-w-0 truncate text-fill">{l.summary}</span>{l.status && <span className="text-muted">· {l.status}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {!!issue.comments?.length && (
+        <div className="mt-3 border-t border-line pt-3">
+          <button type="button" onClick={() => setComments(!comments)} aria-expanded={comments} className="flex items-center gap-1.5 text-[13px] font-medium text-fill hover:text-text">
+            Комментарии · {issue.commentCount ?? issue.comments.length}
+            <ChevronDown className={cx('transition-transform', !comments && '-rotate-90')} />
+          </button>
+          {comments && (
+            <ul className="mt-2 space-y-2">
+              {(issue.commentCount ?? 0) > issue.comments.length && <li className="text-xs text-muted">Показаны последние {issue.comments.length}.</li>}
+              {issue.comments.map((c, i) => (
+                <li key={i} className="rounded-xl bg-bg/60 px-3 py-2 text-[13px]">
+                  <p className="text-xs text-muted">{c.author || 'Без автора'}{c.created ? ` · ${formatDate(c.created)}` : ''}</p>
+                  <RichText text={c.body} known={known} onKey={onKey} className="mt-1 text-fill" />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}
+
+/** Раздел «Jira» в панели задачи: по ключам из атрибута br_jira. */
+export function JiraSection({ task, view, snapshotId, known, onKey }: {
+  task: Task; view: JiraView | undefined; snapshotId: number; known: Set<string>; onKey: (key: string) => void;
+}) {
+  const refresh = useRefreshJira(snapshotId);
+  if (!task.jiraKeys.length) return null;
+  const pending = task.jiraKeys.filter((k) => !view?.issues[k]);
+  return (
+    <section className="mt-5" aria-label="Jira">
+      <h3 className="mb-2 flex items-center gap-2 text-xs font-semibold tracking-wide text-muted uppercase">
+        Jira <span className="font-normal normal-case">· {task.jiraKeys.length}</span>
+      </h3>
+      <div className="space-y-2">
+        {task.jiraKeys.filter((k) => view?.issues[k]).map((k) => <JiraCard key={k} issue={view!.issues[k]!} known={known} onKey={onKey} />)}
+        {pending.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-card p-4 text-sm">
+            {pending.map((k) => <CopyCode key={k} value={k} />)}
+            {view?.enabled
+              ? <Button kind="ghost" className="!min-h-8 !px-2.5 !text-[13px] sm:ml-auto" onClick={() => refresh.mutate()} busy={refresh.isPending}>Загрузить из Jira</Button>
+              : <a className="text-[13px] text-accent sm:ml-auto" href={href('/settings')}>Подключить Jira</a>}
+            {refresh.isError && <div className="w-full"><Notice>{errorText(refresh.error)}</Notice></div>}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+type Show = 'all' | 'only' | 'missing';
+
+/** Сверка релиза с Jira: что связано, что есть только в Jira, на что Jira не ответила. */
+export function JiraReleaseView({ tasks, view, snapshotId, onOpen }: { tasks: Task[]; view: JiraView | undefined; snapshotId: number; onOpen: (t: Task) => void }) {
+  const [show, setShow] = useState<Show>('all');
+  if (!view) return null;
+  if (!view.enabled) {
+    return <Empty title="Jira не подключена" text="Укажи адрес Jira и Personal Access Token в настройках."><a className="text-accent" href={href('/settings')}>В настройки</a></Empty>;
+  }
+  const byJira = new Map<string, Task[]>();
+  tasks.forEach((t) => t.jiraKeys.forEach((k) => byJira.set(k, [...(byJira.get(k) ?? []), t])));
+  const keys = [...view.keys, ...(view.release?.keys ?? []).filter((k) => !byJira.has(k))];
+  const loaded = keys.filter((k) => view.issues[k]);
+  const only = loaded.filter((k) => !byJira.has(k));
+  const missing = view.keys.filter((k) => view.issues[k]?.missing);
+  const shown = (show === 'only' ? only : show === 'missing' ? missing : loaded).map((k) => view.issues[k]!);
+
+  return (
+    <>
+      <JiraBar snapshotId={snapshotId} view={view} />
+      {!loaded.length ? (
+        <Empty title="Данных из Jira ещё нет" text="Нажми «Обновить из Jira» — подтянутся задачи по ключам из СберТрека и, если задан JQL релиза, все задачи Jira по релизу." />
+      ) : (
+        <>
+          {!view.release && <p className="mb-3 text-sm text-muted">Чтобы найти задачи Jira, которых нет в СберТреке, задай JQL релиза в <a className="text-accent" href={href('/settings')}>настройках</a>.</p>}
+          <div className="-mx-4 mb-4 flex gap-2 overflow-x-auto px-4 no-bar sm:mx-0 sm:flex-wrap sm:px-0">
+            <Chip on={show === 'all'} onClick={() => setShow('all')} count={loaded.length}>Все</Chip>
+            {view.release && <Chip on={show === 'only'} onClick={() => setShow('only')} count={only.length} dot="var(--color-s-review)">Только в Jira</Chip>}
+            {missing.length > 0 && <Chip on={show === 'missing'} onClick={() => setShow('missing')} count={missing.length} dot="var(--color-late)">Не найдены в Jira</Chip>}
+          </div>
+          {view.release && <p className="mb-3 font-mono text-xs text-muted">JQL: {view.release.jql}</p>}
+          {shown.length ? (
+            <ul className="max-w-5xl space-y-2">
+              {shown.map((issue) => {
+                const linked = byJira.get(issue.key) ?? [];
+                return (
+                  <li key={issue.key} className="rounded-card bg-card px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <CopyCode value={issue.key} className="!text-text" />
+                      {!issue.missing && <StatusPill group={jiraGroup(issue)} status={issue.status ?? ''} />}
+                      {issue.type && <span className="text-xs text-muted">{issue.type}</span>}
+                      <a href={issue.url} target="_blank" rel="noopener noreferrer" aria-label={`Открыть ${issue.key} в Jira`} className="ml-auto text-muted hover:text-accent"><ExternalIcon /></a>
+                    </div>
+                    <p className={cx('mt-1 font-medium', issue.missing && 'text-muted italic')}>{issue.missing ? 'Jira не вернула задачу: ключа нет или нет доступа' : issue.summary}</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[13px]">
+                      {linked.length
+                        ? <>
+                            <span className="text-muted">В СберТреке:</span>
+                            {linked.map((t) => (
+                              <button key={t.key} type="button" onClick={() => onOpen(t)} className="rounded-lg bg-accent/10 px-2 py-0.5 font-mono text-accent hover:bg-accent/20">{t.key}</button>
+                            ))}
+                          </>
+                        : <span className="font-medium text-s-review">Нет связанной задачи в СберТреке</span>}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : <Empty title="Таких задач нет" />}
+        </>
+      )}
+    </>
+  );
+}

@@ -1,6 +1,7 @@
 """Вымышленный СберТрек для деморежима. Отвечает в том же формате, что и настоящий API,
 поэтому демо проходит через тот же разбор. Три состояния релиза позволяют проверить сравнение."""
 import json
+import re
 import random
 
 from .parsing import LINK_FIND, UNIT_FIND
@@ -192,3 +193,76 @@ class DemoTracker:
         if path == UNIT_FIND:
             return {"items": [_unit(tasks[k]) for k in body["filters"]["units"] if k in tasks]}
         raise AssertionError(path)
+
+
+# --- Jira для деморежима ------------------------------------------------------
+
+DEMO_JIRA_BASE = "https://jira.demo.truetrack.local"
+JIRA_ONLY = ["Хранение токенов интеграции в секрет-хранилище", "Маскирование ПДн в логах шлюза",
+             "Обновление библиотеки разбора XML", "Ротация ключей подписи вебхуков"]
+JIRA_STATUSES = [("Open", "new"), ("In Progress", "indeterminate"), ("Code Review", "indeterminate"),
+                 ("Resolved", "done"), ("Closed", "done")]
+
+
+def _jira_raw(key: str, title: str) -> dict:
+    rnd = random.Random(key)
+    status, category = rnd.choice(JIRA_STATUSES)
+    other = f"JRA-{rnd.randint(2101, 2136)}"
+    person = lambda: {"name": "u" + str(rnd.randint(100, 999)), "displayName": rnd.choice(PEOPLE)}
+    description = (
+        f"h3. Бизнес-требование\n{title}: пользователь должен работать только со своими данными.\n\n"
+        "h3. Требования ИБ\n"
+        f"* Проверка прав на сервере для каждого запроса\n* Событие в журнал аудита: {rnd.choice(['изменение', 'чтение', 'выгрузка'])}\n"
+        "* Без ПДн в логах\n\n"
+        f"Архитектура: [страница в Confluence|https://confluence.demo.truetrack.local/pages/{rnd.randint(1000, 9999)}]\n"
+        "{noformat}\nPOST /api/v2/settings  -> 403 для роли viewer\n{noformat}")
+    return {"key": key, "fields": {
+        "summary": title, "issuetype": {"name": "Story"}, "status": {"name": status, "statusCategory": {"key": category}},
+        "priority": {"name": rnd.choice(["Major", "Critical", "Minor"])}, "assignee": person(), "reporter": person(),
+        "created": "2026-10-1%dT09:00:00.000+0300" % rnd.randint(0, 9), "updated": "2026-12-0%dT12:30:00.000+0300" % rnd.randint(1, 3),
+        "resolution": {"name": "Done"} if category == "done" else None,
+        "fixVersions": [{"name": "2026.12"}], "labels": rnd.sample(["security", "pdn", "audit", "api", "ui"], 2),
+        "components": [{"name": rnd.choice(["Шлюз", "Веб-клиент", "Отчёты"])}],
+        "description": description,
+        "issuelinks": [{"type": {"name": "Relates", "inward": "relates to", "outward": "relates to"},
+                        "outwardIssue": {"key": other, "fields": {"summary": "Смежная доработка", "status": {"name": "Open"}, "issuetype": {"name": "Task"}}}}],
+        "comment": {"total": 2, "comments": [
+            {"author": person(), "created": "2026-12-01T10:00:00.000+0300", "body": "Уточнили с архитектором: роль viewer только читает."},
+            {"author": person(), "created": "2026-12-02T15:20:00.000+0300", "body": "Добавлены автотесты на 403, см. [MR|https://git.demo.truetrack.local/mr/42]."}]},
+    }}
+
+
+class DemoJira:
+    """Вымышленная Jira: карточки для ключей JRA-* из демо-задач и пара историй «только в Jira»."""
+    demo = True
+    base = DEMO_JIRA_BASE
+
+    def __init__(self, journal):
+        self.journal = journal
+
+    def close(self) -> None:
+        pass
+
+    def _titles(self) -> dict[str, str]:
+        titles = {t["jira"]: t["summary"] for t in _base_tasks().values() if t["jira"]}
+        titles.update({f"JRA-{3001 + i}": title for i, title in enumerate(JIRA_ONLY)})
+        return titles
+
+    def myself(self) -> dict:
+        self.journal.add("Демо", "Jira GET /rest/api/2/myself (имитация)")
+        return {"name": "demo", "displayName": "Демо-пользователь"}
+
+    def issues(self, keys: list[str]) -> dict[str, dict]:
+        from .jira import missing_issue, normalize_issue
+        self.journal.add("Демо", f"Jira: карточки {len(keys)} задач (имитация)")
+        titles = self._titles()
+        return {k: normalize_issue(_jira_raw(k, titles[k]), self.base) if k in titles else missing_issue(k, self.base) for k in keys}
+
+    def search(self, jql: str) -> list[dict]:
+        from .jira import normalize_issue
+        self.journal.add("Демо", f"Jira JQL: {jql} (имитация)")
+        release = (re.findall(r"[A-Z][A-Z0-9_]*-\d+", jql) or [DEMO_RELEASE])[0]
+        titles = self._titles()
+        keys = [k for k in sorted(titles) if k.startswith("JRA-2") and random.Random(release + k).random() < 0.7]
+        keys += [k for k in sorted(titles) if k.startswith("JRA-3") and random.Random(release + k).random() < 0.6]
+        return [normalize_issue(_jira_raw(k, titles[k]), self.base) for k in keys]

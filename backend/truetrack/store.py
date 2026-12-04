@@ -54,6 +54,21 @@ CREATE TABLE IF NOT EXISTS summaries (
   created_at TEXT NOT NULL,
   PRIMARY KEY (origin, tenant, task_key)
 );
+CREATE TABLE IF NOT EXISTS jira_issues (
+  base TEXT NOT NULL,
+  issue_key TEXT NOT NULL,
+  data TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  PRIMARY KEY (base, issue_key)
+);
+CREATE TABLE IF NOT EXISTS jira_releases (
+  base TEXT NOT NULL,
+  release TEXT NOT NULL,
+  jql TEXT NOT NULL,
+  keys TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  PRIMARY KEY (base, release)
+);
 """
 
 # Колонки, добавленные после первой версии схемы: старые базы догоняются ALTER TABLE.
@@ -256,3 +271,30 @@ class Store:
                 f"SELECT * FROM summaries WHERE origin=? AND tenant=? AND task_key IN ({','.join('?' * len(keys))})",
                 (origin, tenant, *keys)).fetchall()
         return {r["task_key"]: {**json.loads(r["result"]), "digest": r["digest"], "createdAt": r["created_at"]} for r in rows}
+
+    # Кэш Jira: карточки по адресу Jira и ключу, выборка JQL по релизу
+    def save_jira_issues(self, base: str, issues: list[dict]) -> None:
+        stamp = now()
+        with self.db() as db:
+            db.executemany("INSERT OR REPLACE INTO jira_issues VALUES (?,?,?,?)",
+                           [(base, i["key"], json.dumps(i, ensure_ascii=False), stamp) for i in issues])
+
+    def jira_issues(self, base: str, keys: list[str]) -> dict[str, dict]:
+        """{key: {**issue, fetchedAt}}."""
+        result: dict[str, dict] = {}
+        with self.db() as db:
+            for start in range(0, len(keys), 500):
+                chunk = keys[start:start + 500]
+                rows = db.execute(f"SELECT * FROM jira_issues WHERE base=? AND issue_key IN ({','.join('?' * len(chunk))})",
+                                  (base, *chunk)).fetchall()
+                result.update({r["issue_key"]: {**json.loads(r["data"]), "fetchedAt": r["fetched_at"]} for r in rows})
+        return result
+
+    def save_jira_release(self, base: str, release: str, jql: str, keys: list[str]) -> None:
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO jira_releases VALUES (?,?,?,?,?)", (base, release, jql, json.dumps(keys), now()))
+
+    def jira_release(self, base: str, release: str) -> dict | None:
+        with self.db() as db:
+            row = db.execute("SELECT * FROM jira_releases WHERE base=? AND release=?", (base, release)).fetchone()
+        return {"jql": row["jql"], "keys": json.loads(row["keys"]), "fetchedAt": row["fetched_at"]} if row else None

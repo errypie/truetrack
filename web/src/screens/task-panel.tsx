@@ -1,11 +1,12 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, CloseIcon, ExternalIcon, SparkIcon } from '../icons';
-import { api, errorText, type Task } from '../lib/api';
+import { api, errorText, type JiraView, type Task } from '../lib/api';
 import { severityOf } from '../lib/severity';
 import { formatDate, formatWhen } from '../lib/tasks';
 import { CopyCode, FavoriteButton, RichText, SeverityBadge } from '../parts';
 import { Button, cx, Notice, StatusPill, TypeBadge } from '../ui';
+import { JiraSection } from './jira';
 
 const HIDDEN_ATTRIBUTES = ['assigned_to', 'premigration_author', 'fixversion', 'br_jira'];
 
@@ -83,8 +84,8 @@ function SummaryBlock({ task, snapshotId, busy }: { task: Task; snapshotId: numb
 }
 
 /** Боковая панель задачи. Стрелки ← → листают текущий список, Esc закрывает. Главное — описание. */
-export function TaskPanel({ task, list, all, snapshotId, summarizing, onClose, onOpen }: {
-  task: Task; list: Task[]; all: Task[]; snapshotId: number; summarizing: string | null | undefined;
+export function TaskPanel({ task, list, all, snapshotId, jira, summarizing, onClose, onOpen }: {
+  task: Task; list: Task[]; all: Task[]; snapshotId: number; jira: JiraView | undefined; summarizing: string | null | undefined;
   onClose: () => void; onOpen: (t: Task) => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
@@ -151,6 +152,8 @@ export function TaskPanel({ task, list, all, snapshotId, summarizing, onClose, o
                   className="font-read text-[17px] leading-[1.75] text-text" />
               : <p className="text-muted">В карточке описания нет.</p>}
           </section>
+
+          <JiraSection task={task} view={jira} snapshotId={snapshotId} known={known} onKey={openKey} />
 
           <button type="button" onClick={() => setFacts(!facts)} aria-expanded={facts} className="mt-5 flex items-center gap-2 text-sm font-medium text-fill hover:text-text">
             Поля задачи <ChevronDown className={cx('transition-transform', !facts && '-rotate-90')} />

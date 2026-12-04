@@ -20,6 +20,7 @@ export const useRun = (id: number) =>
   useQuery({ queryKey: ['run', id], queryFn: () => api.run(id), refetchInterval: (q) => (q.state.data?.active || q.state.data?.state === 'running' ? 2000 : false) });
 export const useFavorites = () => useQuery({ queryKey: ['favorites'], queryFn: api.favorites });
 export const useSystems = () => useQuery({ queryKey: ['systems'], queryFn: api.systems });
+export const useJira = (snapshotId: number) => useQuery({ queryKey: ['jira', snapshotId], queryFn: () => api.jira(snapshotId) });
 export const useInsights = (snapshotId: number) =>
   useQuery({ queryKey: ['insights', snapshotId], queryFn: () => api.insights(snapshotId), refetchInterval: (q) => (q.state.data?.job.active ? 2000 : false) });
 

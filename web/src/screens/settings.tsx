@@ -70,6 +70,56 @@ function GigaCodeForm({ status }: { status: Status }) {
   );
 }
 
+function JiraForm({ status }: { status: Status }) {
+  const j = status.jira;
+  const [base, setBase] = useState(j.baseFromEnv ? '' : j.base ?? '');
+  const [caFile, setCaFile] = useState(j.caFile ?? '');
+  const [jql, setJql] = useState(j.releaseJql);
+  const [token, setToken] = useState('');
+  const save = useStatusMutation(({ clear }: { clear: boolean }) =>
+    api.setJira({ base, caFile, releaseJql: jql, token: clear ? undefined : token, clearToken: clear }));
+  const check = useMutation({ mutationFn: api.checkJira });
+  const tokenLabel = j.tokenSource === 'env' ? 'Токен взят из .env' : j.tokenSource === 'memory' ? 'Токен задан (в памяти)' : 'Personal Access Token';
+  return (
+    <Section title="Jira" sub={<>Jira Server / Data Center, Personal Access Token (<code className="font-mono">Authorization: Bearer</code>).
+      Надёжнее держать токен в <code className="font-mono">~/.truetrack/.env</code> строкой <code className="font-mono">TRUETRACK_JIRA_TOKEN=…</code> — он не попадает ни в базу, ни в репозиторий.
+      Токен из этого поля живёт только в памяти до перезапуска.</>}>
+      <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate({ clear: false }, { onSuccess: () => setToken('') }); }}>
+        <Field label="HTTPS-адрес Jira" hint={j.baseFromEnv ? `Сейчас из TRUETRACK_JIRA_URL: ${j.base}` : 'Корень Jira, например https://jira.example или https://host/jira'}>
+          <input className="field" value={base} onChange={(e) => setBase(e.target.value)} placeholder="https://jira.example" spellCheck={false} />
+        </Field>
+        <Field label={tokenLabel} hint={j.tokenSource === 'env' ? 'Введённый здесь токен заменит его до перезапуска.' : undefined}>
+          <input className="field" type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off"
+            placeholder={j.hasToken ? 'Новый, чтобы заменить' : ''} />
+        </Field>
+        <div className="sm:col-span-2">
+          <Field label="JQL задач релиза (необязательно)"
+            hint={<>{'{release}'} заменится на ключ релиза. Например <code className="font-mono">fixVersion = "{'{release}'}"</code> или <code className="font-mono">labels = "{'{release}'}"</code>. Покажет задачи Jira, которых нет в СберТреке.</>}>
+            <input className="field font-mono text-[13px]" value={jql} onChange={(e) => setJql(e.target.value)} placeholder={'fixVersion = "{release}"'} spellCheck={false} />
+          </Field>
+        </div>
+        <div className="sm:col-span-2">
+          <Field label="Корпоративный CA-сертификат (необязательно)" hint="PEM-файл. Пусто — тот же, что у СберТрека, или системные сертификаты.">
+            <input className="field font-mono text-[13px]" value={caFile} onChange={(e) => setCaFile(e.target.value)} placeholder="/home/user/certs/corp-ca.pem" spellCheck={false} autoComplete="off" />
+          </Field>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+          <Button type="submit" busy={save.isPending}>Сохранить</Button>
+          <Button kind="plain" onClick={() => check.mutate()} busy={check.isPending} disabled={!j.base && !j.demo}>Проверить подключение</Button>
+          {j.tokenSource === 'memory' && <Button kind="ghost" onClick={() => save.mutate({ clear: true })}>Удалить токен из памяти</Button>}
+        </div>
+      </form>
+      {save.isError && <div className="mt-3"><Notice>{errorText(save.error)}</Notice></div>}
+      {check.isError && <div className="mt-3"><Notice>{errorText(check.error)}</Notice></div>}
+      {check.isSuccess && <p className="mt-3 text-sm text-accent" role="status">Подключено: {check.data.user} · {check.data.base}</p>}
+      <p className="mt-4 text-sm text-muted">
+        {j.demo ? 'Сейчас деморежим: без адреса используется вымышленная Jira.'
+          : j.base ? `Сейчас: ${j.base}${j.hasToken ? '' : ' · токена нет'}` : 'Jira не подключена.'}
+      </p>
+    </Section>
+  );
+}
+
 function PromptEditor({ prompt, onDone }: { prompt?: Prompt; onDone: () => void }) {
   const [name, setName] = useState(prompt?.name ?? '');
   const [body, setBody] = useState(prompt?.body ?? '');
@@ -136,9 +186,7 @@ export function SettingsScreen() {
             <CookieCard status={s} compact />
             <GigaCodeForm status={s} />
             <Prompts />
-            <Section title="Jira" sub="Следующий этап: подтягивать связанные истории из Jira Server/Data Center по Personal Access Token.">
-              <p className="text-sm text-muted">Пока не подключено.</p>
-            </Section>
+            <JiraForm key={`${s.jira.base ?? ''}|${s.jira.caFile ?? ''}|${s.jira.releaseJql}`} status={s} />
           </div>
         )}
       </Loaded>

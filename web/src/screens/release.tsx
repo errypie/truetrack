@@ -1,8 +1,8 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo } from 'react';
-import { BoardIcon, ChartIcon, DiffIcon, ListIcon, RefreshIcon, SparkIcon } from '../icons';
+import { BoardIcon, ChartIcon, DiffIcon, LayersIcon, ListIcon, RefreshIcon, SparkIcon } from '../icons';
 import { api, errorText, type Insights, type Snapshot, type Task } from '../lib/api';
-import { useFavorites, useInsights, useReleases, useSnapshot, useSystems } from '../lib/queries';
+import { useFavorites, useInsights, useJira, useReleases, useSnapshot, useSystems } from '../lib/queries';
 import { href, useParams } from '../lib/router';
 import { applyFilters, formatWhen, readFilters, sortByGroup, tasksWord } from '../lib/tasks';
 import { systemOf } from '../lib/text';
@@ -13,15 +13,17 @@ import { BoardView } from './board';
 import { CompareView } from './compare';
 import { Dashboard } from './dashboard';
 import { FilterBar } from './filters';
+import { JiraBar, JiraReleaseView } from './jira';
 import { ListView } from './list';
 import { TaskPanel } from './task-panel';
 
-export type View = 'overview' | 'list' | 'board' | 'compare' | 'analysis';
+export type View = 'overview' | 'list' | 'board' | 'compare' | 'jira' | 'analysis';
 const VIEWS: { id: View; label: string; icon: typeof ChartIcon }[] = [
   { id: 'overview', label: 'Обзор', icon: ChartIcon },
   { id: 'list', label: 'Список', icon: ListIcon },
   { id: 'board', label: 'Доска', icon: BoardIcon },
   { id: 'compare', label: 'Изменения', icon: DiffIcon },
+  { id: 'jira', label: 'Jira', icon: LayersIcon },
   { id: 'analysis', label: 'Анализ', icon: SparkIcon },
 ];
 
@@ -121,6 +123,7 @@ function ReleaseBody({ view, snapshot, snapshots }: { view: View; snapshot: Snap
   const { params, set } = useParams();
   const filters = readFilters(params);
   const [tasks, insights] = useRichTasks(snapshot);
+  const jira = useJira(snapshot.id).data;
   const visible = useMemo(() => applyFilters(tasks, filters).sort(sortByGroup),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [tasks, params.toString()]);
@@ -139,13 +142,15 @@ function ReleaseBody({ view, snapshot, snapshots }: { view: View; snapshot: Snap
       {(view === 'list' || view === 'board') && (
         <>
           <SummaryBar snapshot={snapshot} insights={insights} />
+          <JiraBar snapshotId={snapshot.id} view={jira} />
           <FilterBar tasks={tasks} filters={filters} shown={visible.length} />
           {view === 'list' ? <ListView tasks={visible} onOpen={open} selected={selectedKey} /> : <BoardView tasks={visible} onOpen={open} selected={selectedKey} />}
         </>
       )}
       {view === 'compare' && <CompareView snapshot={snapshot} snapshots={snapshots} onOpen={open} />}
+      {view === 'jira' && <JiraReleaseView tasks={tasks} view={jira} snapshotId={snapshot.id} onOpen={open} />}
       {view === 'analysis' && <AnalysisView snapshot={snapshot} visible={visible} filtered={Object.values(filters).some(Boolean)} />}
-      {selected && <TaskPanel task={selected} list={view === 'list' || view === 'board' ? visible : tasks} all={tasks} snapshotId={snapshot.id}
+      {selected && <TaskPanel task={selected} list={view === 'list' || view === 'board' ? visible : tasks} all={tasks} snapshotId={snapshot.id} jira={jira}
         summarizing={insights?.job.active ? insights.job.current : null} onClose={() => set({ task: null })} onOpen={open} />}
     </>
   );
