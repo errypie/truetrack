@@ -3,7 +3,7 @@ import { ErrorBoundary } from './error-boundary';
 import { GearIcon, LayersIcon, PulseIcon, SparkIcon } from './icons';
 import { useReleases, useStatus, useSystems } from './lib/queries';
 import { systemOf } from './lib/text';
-import { href, useRoute } from './lib/router';
+import { href, releaseHref, useParams, useRoute } from './lib/router';
 import { HomeScreen } from './screens/home';
 import { JournalScreen } from './screens/journal';
 import { ReleaseScreen } from './screens/release';
@@ -65,6 +65,7 @@ function Sidebar({ active }: { active: string }) {
   const releases = useReleases().data ?? [];
   const systems = useSystems().data ?? {};
   const { path } = useRoute();
+  const { params } = useParams();
   const grouped = [...releases.reduce((map, r) => map.set(systemOf(r.release), [...(map.get(systemOf(r.release)) ?? []), r]), new Map<string, typeof releases>())]
     .sort((a, b) => a[0].localeCompare(b[0], 'ru'));
   return (
@@ -90,12 +91,15 @@ function Sidebar({ active }: { active: string }) {
               </a>
               <ul className="space-y-0.5">
                 {list.slice(0, 6).map((r) => {
-                  const current = path[0] === 'r' && path[1] === r.release;
+                  const current = path[0] === 'r' && path[1] === r.release && (params.get('src') === 'jira') === (r.source === 'jira');
                   return (
-                    <li key={r.release}>
-                      <a href={href(`/r/${encodeURIComponent(r.release)}`)} aria-current={current ? 'page' : undefined}
+                    <li key={`${r.source}-${r.release}`}>
+                      <a href={releaseHref(r)} aria-current={current ? 'page' : undefined}
                         className={cx('flex items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-sm', current ? 'bg-card text-text' : 'text-fill hover:bg-card')}>
-                        <span className="truncate font-mono text-[13px]">{r.release}</span>
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate font-mono text-[13px]">{r.release}</span>
+                          {r.source === 'jira' && <span className="shrink-0 rounded bg-line px-1 text-[10px] font-semibold text-fill">JIRA</span>}
+                        </span>
                         <span className="text-xs text-muted">{r.snapshots[0]!.total}</span>
                       </a>
                     </li>

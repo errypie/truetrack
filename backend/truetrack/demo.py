@@ -258,6 +258,18 @@ class DemoJira:
         titles = self._titles()
         return {k: normalize_issue(_jira_raw(k, titles[k]), self.base) if k in titles else missing_issue(k, self.base) for k in keys}
 
+    def release(self, key: str):
+        """Релизы демо есть и в Jira: карточка релиза связана с задачами JRA-* и парой задач «только в Jira»."""
+        from .jira import normalize_issue
+        self.journal.add("Демо", f"Jira GET /rest/api/2/issue/{key} (имитация)")
+        if key not in DEMO_RELEASES:
+            return None
+        titles = self._titles()
+        keys = [k for k in sorted(titles) if random.Random(key + k).random() < 0.6] + [f"JRA-{2200 + i}" for i in range(2)]
+        raw = _jira_raw(key, f"Релиз {key}")
+        raw["fields"]["issuetype"] = {"name": "Release"}
+        return normalize_issue(raw, self.base), keys
+
     def search(self, jql: str, limit: int = 500) -> list[dict]:
         from .jira import normalize_issue
         self.journal.add("Демо", f"Jira JQL: {jql} (имитация)")

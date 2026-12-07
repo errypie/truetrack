@@ -621,3 +621,56 @@ def test_jira_live_search_demo(tmp_path):
     data = make(tmp_path).get("/api/jira/search", params={"q": "аудит"}).json()
     issues = data["results"][0]["issues"]
     assert issues and all("аудит" in (i["summary"] + i["description"]).lower() for i in issues)
+
+
+def test_load_release_from_jira_demo_keeps_sources_apart(tmp_path):
+    client = make(tmp_path)
+    r = client.post("/api/releases/load", json={"release": "DEMO-42", "source": "jira"}, headers=H).json()
+    assert r["source"] == "jira" and r["cached"] is False
+    snap = client.get(f"/api/snapshots/{r['snapshotId']}").json()
+    assert snap["source"] == "jira" and snap["tasks"]
+    task = next(t for t in snap["tasks"] if not t["missing"])
+    assert task["key"].startswith("JRA-") and task["url"].startswith("https://jira.demo") and task["jiraKeys"] == [task["key"]]
+    assert any(t["missing"] for t in snap["tasks"])  # связь на задачу, которой нет в Jira
+    entries = [e for e in client.get("/api/releases").json() if e["release"] == "DEMO-42"]
+    assert sorted(e["source"] for e in entries) == ["jira", "sbertrack"]
+    # повторное открытие — из кэша, СберТрек-снимок не подмешивается
+    again = client.post("/api/releases/load", json={"release": "DEMO-42", "source": "jira"}, headers=H).json()
+    assert again == {"snapshotId": r["snapshotId"], "cached": True, "source": "jira"}
+    st = next(e for e in entries if e["source"] == "sbertrack")["snapshots"][0]["id"]
+    assert client.get(f"/api/compare?base={st}&target={r['snapshotId']}").status_code == 400
+    assert client.post("/api/releases/load", json={"release": "NOPE-1", "source": "jira"}, headers=H).status_code == 404
+
+
+def test_load_release_from_two_jira_servers(tmp_path):
+    def handler(request: httpx.Request):
+        host, path = request.url.host, request.url.path
+        if path.endswith("/issue/REL-7"):
+            if host == "sec.example":
+                return httpx.Response(404, json={"errorMessages": ["Issue Does Not Exist"]})
+            raw = jira_issue("REL-7", "Релиз 7")
+            raw["fields"]["issuelinks"] = [{"type": {"outward": "includes"}, "outwardIssue": {"key": "APP-1"}},
+                                           {"type": {"inward": "is part of"}, "inwardIssue": {"key": "APP-2"}}]
+            raw["fields"]["subtasks"] = [{"key": "APP-3"}]
+            return httpx.Response(200, json=raw)
+        jql = request.url.params["jql"]
+        keys = jql[jql.index("(") + 1:-1].split(",")
+        found = [{**jira_issue(k, f"Задача {k}"), "fields": {**jira_issue(k)["fields"], "summary": f"Задача {k}",
+                  "issuetype": {"name": "Bug" if k == "APP-2" else "Story"}, "status": {"name": "Done", "statusCategory": {"key": "done"}}}}
+                 for k in keys if k != "APP-3"]
+        return httpx.Response(200, json={"total": len(found), "issues": found})
+
+    write_env(tmp_path, "TRUETRACK_JIRA_URL=https://jira.example\nTRUETRACK_JIRA_TOKEN=pat-main-111\n"
+                        "TRUETRACK_JIRA_2_NAME=Jira ИБ\nTRUETRACK_JIRA_2_URL=https://sec.example\nTRUETRACK_JIRA_2_TOKEN=pat-sec-222\n")
+    client = make(tmp_path, jira_transport=httpx.MockTransport(handler))
+    r = client.post("/api/releases/load", json={"release": "rel-7", "source": "jira"}, headers=H).json()
+    tasks = {t["key"]: t for t in client.get(f"/api/snapshots/{r['snapshotId']}").json()["tasks"]}
+    assert sorted(tasks) == ["APP-1", "APP-2", "APP-3"]
+    assert tasks["APP-1"]["category"] == "story" and tasks["APP-2"]["category"] == "defect"
+    assert tasks["APP-1"]["statusGroup"] == "done" and tasks["APP-3"]["missing"] is True
+    assert tasks["APP-1"]["attributes"]["jira_server"]["value"] == "Jira"
+    entry = next(e for e in client.get("/api/releases").json() if e["release"] == "REL-7")
+    assert entry["source"] == "jira" and entry["jiraServer"] == ""
+    # только второй сервер — там релиза нет
+    r = client.post("/api/releases/load", json={"release": "REL-7", "source": "jira:Jira ИБ", "refresh": True}, headers=H)
+    assert r.status_code == 404 and "«Jira ИБ»" in r.json()["error"]["message"]

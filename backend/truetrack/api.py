@@ -14,7 +14,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .analysis import DEFAULT_BASE, SERVICE_RETRY_DELAYS, Analyzer, normalize_base
 from .compare import compare
 from .demo import DEMO_RELEASE, DEMO_RELEASES, DemoJira, DemoTracker
-from .jira import SEARCH_RESULTS, JiraClient, JiraError, JiraServer, JiraUnauthorized, load_servers, parse_query
+from .jira import (SEARCH_RESULTS, JiraClient, JiraError, JiraServer, JiraUnauthorized, issue_to_task, load_servers,
+                   parse_query)
 from .journal import Journal
 from .parsing import KEY, ParseError, load_release
 from .sbertrack import SberTrackClient, TrackerError, Unauthorized, check_ca_file
@@ -77,6 +78,8 @@ class CookieIn(BaseModel):
 class LoadIn(BaseModel):
     release: str = Field(max_length=80)
     refresh: bool = False
+    # sbertrack · jira (все серверы) · jira:<название сервера>; без него «Обновить» берёт источник последнего снимка
+    source: str | None = Field(default=None, max_length=200)
 
 
 class PromptIn(BaseModel):
@@ -295,13 +298,16 @@ def create_app(config: Config) -> FastAPI:
         release = body.release.strip().upper()
         if not KEY.fullmatch(release):
             raise ApiError(400, "Введи ключ релиза в формате PROJECT-123.")
+        source = (body.source or "sbertrack").strip()
+        if source.startswith("jira"):
+            return load_from_jira(release, body.refresh, source.partition(":")[2])
         with state.lock:
             origin, tenant = state.scope()
             if not body.refresh and (latest := store.latest_snapshot_id(origin, tenant, release)):
                 journal.add("Приложение", f"{release}: открыт сохранённый снимок #{latest}")
                 return {"snapshotId": latest, "cached": True}
             if state.demo:
-                count = len(next((r["snapshots"] for r in store.releases(origin, tenant) if r["release"] == release), []))
+                count = len(next((r["snapshots"] for r in store.releases(origin, tenant) if r["release"] == release and r["source"] == "sbertrack"), []))
                 state.tracker.variant = min(count, 2)
             journal.add("Приложение", f"{release}: загрузка из СберТрека")
             try:
@@ -317,9 +323,54 @@ def create_app(config: Config) -> FastAPI:
             journal.add("Приложение", f"{release}: снимок #{snapshot_id}, задач {len(tasks)}")
         return {"snapshotId": snapshot_id, "cached": False}
 
+    def load_from_jira(release: str, refresh: bool, only: str) -> dict:
+        """Релиз из Jira: карточка с ключом релиза и задачи, связанные с ней (Issue Links и подзадачи)."""
+        origin, tenant = state.scope()
+        if not refresh and (latest := store.latest_snapshot_id(origin, tenant, release, "jira")):
+            journal.add("Приложение", f"{release}: открыт сохранённый снимок из Jira #{latest}")
+            return {"snapshotId": latest, "cached": True, "source": "jira"}
+        servers = [s for s in jira_servers() if not s.error and (not only or s.name == only)]
+        if not servers:
+            raise ApiError(400, f"Сервер Jira «{only}» не настроен или с ошибкой в конфиге." if only
+                           else "Jira не настроена — серверы задаются в конфиге, шаблон в настройках.")
+        if not state.jira_lock.acquire(blocking=False):
+            raise ApiError(409, "Jira уже обновляется — подожди пару секунд.")
+        tasks: dict[str, dict] = {}
+        found_on, errors, links = [], [], 0
+        try:
+            for server in servers:
+                client = jira_client(server)
+                try:
+                    found = client.release(release)
+                    if found is None:
+                        continue
+                    _, keys = found
+                    found_on.append(server.name)
+                    links += len(keys)
+                    issues = client.issues(keys) if keys else {}
+                    store.save_jira_issues(server.base, [i for i in issues.values() if not i["missing"]])
+                    for key, issue in issues.items():
+                        if key not in tasks or tasks[key]["missing"]:
+                            tasks[key] = issue_to_task({**issue, "server": server.name}, server.name)
+                except JiraError as error:
+                    errors.append(jira_error(server, error))
+                finally:
+                    client.close()
+        finally:
+            state.jira_lock.release()
+        where = f"«{only}»" if only else ("Jira" if len(servers) == 1 else "ни одной Jira")
+        if not found_on:
+            raise ApiError(502 if errors else 404, "; ".join(errors) if errors else f"Задача релиза {release} не найдена в {where}.")
+        rows = sorted(tasks.values(), key=lambda t: t["key"])
+        stats = {"links": links, "deleted": 0, "unique": len(rows), "missing": sum(t["missing"] for t in rows),
+                 "jiraServer": only, "foundOn": found_on, "errors": errors}
+        snapshot_id = store.add_snapshot(origin, tenant, release, rows, stats, source="jira")
+        journal.add("Приложение", f"{release}: снимок из Jira #{snapshot_id} ({', '.join(found_on)}), задач {len(rows)}")
+        return {"snapshotId": snapshot_id, "cached": False, "source": "jira"}
+
     @app.delete("/api/releases/{release}")
-    def delete_release(release: str):
-        store.delete_release(*state.scope(), release.upper())
+    def delete_release(release: str, source: str = "sbertrack"):
+        store.delete_release(*state.scope(), release.upper(), source)
         return {"ok": True}
 
     def get_snapshot(snapshot_id: int) -> dict:
@@ -332,13 +383,14 @@ def create_app(config: Config) -> FastAPI:
     def snapshot(snapshot_id: int):
         data = get_snapshot(snapshot_id)
         for task in data["tasks"]:
-            task["url"] = state.tracker.unit_url(task["key"])
+            if task.get("source") != "jira":
+                task["url"] = state.tracker.unit_url(task["key"])
         return data
 
     @app.get("/api/compare")
     def compare_snapshots(base: int, target: int):
         old, new = get_snapshot(base), get_snapshot(target)
-        if old["release"] != new["release"]:
+        if old["release"] != new["release"] or old["source"] != new["source"]:
             raise ApiError(400, "Сравнивать можно только снимки одного релиза.")
         return {"base": {k: old[k] for k in ("id", "fetchedAt")}, "target": {k: new[k] for k in ("id", "fetchedAt")},
                 **compare(old["tasks"], new["tasks"])}

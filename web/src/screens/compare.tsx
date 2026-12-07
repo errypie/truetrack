@@ -129,7 +129,7 @@ type Show = 'all' | 'story' | 'defect' | 'description';
 
 export function CompareView({ snapshot, snapshots, onOpen }: { snapshot: Snapshot; snapshots: number[]; onOpen: (t: Task) => void }) {
   const { params, set } = useParams();
-  const entry = useReleases().data?.find((r) => r.release === snapshot.release);
+  const entry = useReleases().data?.find((r) => r.release === snapshot.release && r.source === snapshot.source);
   const older = snapshots.filter((id) => id < snapshot.id);
   const requested = Number(params.get('base'));
   const base = older.includes(requested) ? requested : older[0] ?? null;

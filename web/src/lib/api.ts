@@ -18,6 +18,8 @@ export interface Task {
   jiraKeys: string[];
   missing: boolean;
   url: string | null;
+  /** 'jira' — задача релиза, загруженного из Jira. */
+  source?: 'jira';
   /** Дополняются на клиенте из /insights и /favorites. */
   favorite?: boolean;
   analysis?: Analysis;
@@ -58,10 +60,12 @@ export interface JiraView {
 }
 
 export interface SnapshotInfo { id: number; fetchedAt: string; total: number; done: number; defects: number }
-export interface Release { release: string; snapshots: SnapshotInfo[] }
+export type ReleaseSource = 'sbertrack' | 'jira';
+export interface Release { release: string; source: ReleaseSource; jiraServer: string; snapshots: SnapshotInfo[] }
 export interface Snapshot {
   id: number;
   release: string;
+  source: ReleaseSource;
   fetchedAt: string;
   stats: { links: number; deleted: number; unique: number; missing: number };
   tasks: Task[];
@@ -125,9 +129,11 @@ export const api = {
   setCookie: (cookie: string) => request<Status>('PUT', '/api/tracker/cookie', { cookie }),
   clearCookie: () => request<Status>('DELETE', '/api/tracker/cookie'),
   releases: () => request<Release[]>('GET', '/api/releases'),
-  load: (release: string, refresh: boolean) =>
-    request<{ snapshotId: number; cached: boolean }>('POST', '/api/releases/load', { release, refresh }),
-  deleteRelease: (release: string) => request<unknown>('DELETE', `/api/releases/${encodeURIComponent(release)}`),
+  /** source: sbertrack · jira (все серверы) · jira:<сервер>. */
+  load: (release: string, refresh: boolean, source = 'sbertrack') =>
+    request<{ snapshotId: number; cached: boolean; source?: ReleaseSource }>('POST', '/api/releases/load', { release, refresh, source }),
+  deleteRelease: (release: string, source: ReleaseSource = 'sbertrack') =>
+    request<unknown>('DELETE', `/api/releases/${encodeURIComponent(release)}?source=${source}`),
   snapshot: (id: number) => request<Snapshot>('GET', `/api/snapshots/${id}`),
   compare: (base: number, target: number) => request<Comparison>('GET', `/api/compare?base=${base}&target=${target}`),
   prompts: () => request<Prompt[]>('GET', '/api/prompts'),

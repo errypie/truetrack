@@ -30,8 +30,13 @@ const VIEWS: { id: View; label: string; icon: typeof ChartIcon }[] = [
 export function ReleaseScreen({ release }: { release: string }) {
   const { params, set } = useParams();
   const releases = useReleases();
-  const entry = releases.data?.find((r) => r.release === release);
   const requested = Number(params.get('s')) || null;
+  // Одноимённые релизы из СберТрека и из Jira хранятся отдельно: по номеру снимка или по ?src=jira.
+  const same = releases.data?.filter((r) => r.release === release) ?? [];
+  const entry = same.find((r) => requested !== null && r.snapshots.some((s) => s.id === requested))
+    ?? same.find((r) => r.source === (params.get('src') === 'jira' ? 'jira' : 'sbertrack')) ?? same[0];
+  const fromJira = entry?.source === 'jira';
+  const source = fromJira ? (entry.jiraServer ? `jira:${entry.jiraServer}` : 'jira') : 'sbertrack';
   const snapshotId = requested ?? entry?.snapshots[0]?.id ?? null;
   const snapshot = useSnapshot(snapshotId);
   const view = (VIEWS.some((v) => v.id === params.get('view')) ? params.get('view') : 'overview') as View;
@@ -39,7 +44,7 @@ export function ReleaseScreen({ release }: { release: string }) {
   const systemName = useSystems().data?.[system];
   const client = useQueryClient();
   const refresh = useMutation({
-    mutationFn: () => api.load(release, true),
+    mutationFn: () => api.load(release, true, source),
     onSuccess: async ({ snapshotId: id }) => {
       await client.invalidateQueries({ queryKey: ['releases'] });
       set({ s: id });
@@ -58,6 +63,7 @@ export function ReleaseScreen({ release }: { release: string }) {
       <PageHeader
         title={<CopyCode value={release} big className="text-[28px] font-semibold tracking-tight" />}
         sub={<>
+          {fromJira && <span className="mr-2 rounded-md bg-line px-1.5 py-0.5 text-xs font-semibold text-fill">Jira{entry.jiraServer ? ` · ${entry.jiraServer}` : ''}</span>}
           <a href={href('/', { system })} className="text-fill hover:text-text">{systemName ? `${systemName} · ${system}` : system}</a>
           {snapshot.data && ` · ${tasksWord(snapshot.data.tasks.length)} · снимок ${formatWhen(snapshot.data.fetchedAt)}${isLatest ? '' : ' (не последний)'}`}
         </>}>
@@ -67,7 +73,7 @@ export function ReleaseScreen({ release }: { release: string }) {
             {snapshots.map((s, i) => <option key={s.id} value={s.id}>{i === 0 ? 'Последний · ' : ''}{formatWhen(s.fetchedAt)}</option>)}
           </select>
         )}
-        <Button kind="plain" onClick={() => refresh.mutate()} busy={refresh.isPending}><RefreshIcon /> Обновить из СберТрека</Button>
+        <Button kind="plain" onClick={() => refresh.mutate()} busy={refresh.isPending}><RefreshIcon /> Обновить из {fromJira ? (entry.jiraServer || 'Jira') : 'СберТрека'}</Button>
       </PageHeader>
       {refresh.isError && <div className="mb-4"><Notice>{errorText(refresh.error)}</Notice></div>}
       <div className="mb-5 overflow-x-auto no-bar">
@@ -141,7 +147,7 @@ function ReleaseBody({ view, snapshot, snapshots }: { view: View; snapshot: Snap
   return (
     <>
       {snapshot.stats.missing > 0 && (
-        <div className="mb-4"><Notice tone="info">Карточки получены не для всех задач: без карточки {snapshot.stats.missing}. Это видно в журнале запросов.</Notice></div>
+        <div className="mb-4"><Notice tone="info">{snapshot.source === 'jira' ? 'Jira вернула не все связанные задачи' : 'Карточки получены не для всех задач'}: без карточки {snapshot.stats.missing}. Это видно в журнале запросов.</Notice></div>
       )}
       {view === 'overview' && <Dashboard snapshot={snapshot} previous={snapshots[snapshots.indexOf(snapshot.id) + 1] ?? null} />}
       {(view === 'list' || view === 'board') && (

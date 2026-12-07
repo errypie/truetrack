@@ -3,40 +3,59 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, ChevronDown, PencilIcon, RefreshIcon, SearchIcon } from '../icons';
 import { api, errorText, type Release } from '../lib/api';
 import { useReleases, useStatus, useSystems } from '../lib/queries';
-import { href, navigate, useParams } from '../lib/router';
+import { href, navigate, releaseHref, useParams } from '../lib/router';
 import { systemOf } from '../lib/text';
 import { formatWhen, percent } from '../lib/tasks';
 import { Button, Card, cx, Empty, Loaded, Notice, PageHeader, Progress } from '../ui';
 import { CookieCard } from './connection';
 
-function LoadForm({ demoRelease, disabled }: { demoRelease: string | null; disabled: boolean }) {
+/** Откуда грузить релиз: СберТрек, все серверы Jira сразу или один из них. */
+function sourceOptions(servers: string[]): [string, string][] {
+  if (!servers.length) return [];
+  const options: [string, string][] = [['sbertrack', 'СберТрек'], ['jira', servers.length > 1 ? 'Jira — все серверы' : 'Jira']];
+  if (servers.length > 1) servers.forEach((s) => options.push([`jira:${s}`, s]));
+  return options;
+}
+
+function LoadForm({ demoRelease, disabled, jiraServers }: { demoRelease: string | null; disabled: boolean; jiraServers: string[] }) {
   const [release, setRelease] = useState(demoRelease ?? '');
+  const [source, setSource] = useState('sbertrack');
+  const fromJira = source.startsWith('jira');
+  const sources = sourceOptions(jiraServers);
   const client = useQueryClient();
   const load = useMutation({
-    mutationFn: ({ key, refresh }: { key: string; refresh: boolean }) => api.load(key, refresh),
+    mutationFn: ({ key, refresh }: { key: string; refresh: boolean }) => api.load(key, refresh, source),
     onSuccess: (result, { key }) => {
       void client.invalidateQueries({ queryKey: ['releases'] });
-      navigate(`/r/${encodeURIComponent(key.trim().toUpperCase())}`, { s: result.snapshotId });
+      navigate(`/r/${encodeURIComponent(key.trim().toUpperCase())}`, { s: result.snapshotId, ...(result.source === 'jira' ? { src: 'jira' } : {}) });
     },
   });
   const submit = (refresh: boolean) => release.trim() && load.mutate({ key: release, refresh });
+  const blocked = disabled && !fromJira;
   return (
     <Card className="p-5" as="section">
       <h2 className="font-semibold">Открыть релиз</h2>
       <p className="mt-1 text-sm text-muted">
-        Ключ релиза в СберТреке. Если релиз уже загружался, откроется сохранённый снимок.
+        {fromJira
+          ? 'Ключ задачи релиза в Jira: в релиз попадут связанные с ней задачи (Issue Links) и подзадачи.'
+          : 'Ключ релиза в СберТреке.'} Если релиз уже загружался, откроется сохранённый снимок.
       </p>
       <form className="mt-4 flex flex-col gap-2 sm:flex-row" onSubmit={(e) => { e.preventDefault(); submit(false); }}>
+        {sources.length > 0 && (
+          <select className="field shrink-0 sm:!w-auto sm:!min-w-44" aria-label="Откуда загрузить" value={source} onChange={(e) => setSource(e.target.value)}>
+            {sources.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        )}
         <input className="field font-mono uppercase sm:max-w-xs" value={release} onChange={(e) => setRelease(e.target.value)}
           placeholder="PROJECT-123" aria-label="Ключ релиза" autoComplete="off" spellCheck={false} />
-        <Button type="submit" disabled={disabled || !release.trim()} busy={load.isPending && !load.variables?.refresh}>
+        <Button type="submit" disabled={blocked || !release.trim()} busy={load.isPending && !load.variables?.refresh}>
           Открыть <ArrowRight />
         </Button>
-        <Button kind="plain" disabled={disabled || !release.trim()} busy={load.isPending && load.variables?.refresh} onClick={() => submit(true)}>
+        <Button kind="plain" disabled={blocked || !release.trim()} busy={load.isPending && load.variables?.refresh} onClick={() => submit(true)}>
           <RefreshIcon /> Загрузить заново
         </Button>
       </form>
-      {load.isPending && <p className="mt-3 text-sm text-muted" role="status">Загружаем состав из СберТрека… Ход загрузки виден в <a className="text-accent" href="#/journal">журнале</a>.</p>}
+      {load.isPending && <p className="mt-3 text-sm text-muted" role="status">Загружаем состав из {fromJira ? (source.includes(':') ? `«${source.slice(5)}»` : 'Jira') : 'СберТрека'}… Ход загрузки виден в <a className="text-accent" href="#/journal">журнале</a>.</p>}
       {load.isError && <div className="mt-3"><Notice>{errorText(load.error)}</Notice></div>}
     </Card>
   );
@@ -46,11 +65,14 @@ function ReleaseCard({ release }: { release: Release }) {
   const last = release.snapshots[0]!;
   const ready = percent(last.done, last.total);
   return (
-    <a href={href(`/r/${encodeURIComponent(release.release)}`)}
+    <a href={releaseHref(release)}
       className="group block rounded-card bg-card p-5 transition-colors hover:bg-raised">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="truncate font-mono text-lg font-semibold">{release.release}</p>
+          <p className="flex items-center gap-2 font-mono text-lg font-semibold">
+            <span className="truncate">{release.release}</span>
+            {release.source === 'jira' && <span className="shrink-0 rounded-md bg-line px-1.5 py-0.5 font-sans text-[11px] font-semibold text-fill" title={release.jiraServer || 'Все серверы Jira'}>Jira</span>}
+          </p>
           <p className="mt-0.5 text-sm text-muted">{formatWhen(last.fetchedAt)}</p>
         </div>
         <span className="text-2xl font-semibold text-accent">{ready}%</span>
@@ -111,7 +133,7 @@ function SystemSection({ code, name, releases, open, onToggle }: { code: string;
       </h2>
       {open && (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-          {releases.map((r) => <ReleaseCard key={r.release} release={r} />)}
+          {releases.map((r) => <ReleaseCard key={`${r.source}-${r.release}`} release={r} />)}
         </div>
       )}
     </section>
@@ -184,7 +206,7 @@ export function HomeScreen() {
       <PageHeader title="Релизы" sub={s?.mode === 'demo' ? 'Деморежим: вымышленные релизы нескольких систем' : s?.tracker.origin} />
       <div className="grid gap-3 xl:grid-cols-2">
         {s && needsCookie && <CookieCard status={s} />}
-        {s && <LoadForm demoRelease={s.demoRelease} disabled={needsCookie} />}
+        {s && <LoadForm demoRelease={s.demoRelease} disabled={needsCookie} jiraServers={s.jira.servers.filter((j) => !j.error).map((j) => j.name)} />}
       </div>
       <Loaded query={releases} heights={[180, 180]}>
         {(list) => list.length ? <Releases list={list} />

@@ -14,6 +14,10 @@ const subscribe = (cb: () => void) => {
   return () => window.removeEventListener('hashchange', cb);
 };
 
+/** Адрес релиза: релизы из Jira живут отдельно от одноимённых релизов СберТрека. */
+export const releaseHref = (r: { release: string; source?: string }, params?: Record<string, string | number | null | undefined>) =>
+  href(`/r/${encodeURIComponent(r.release)}`, { ...(r.source === 'jira' ? { src: 'jira' } : {}), ...params });
+
 export function href(path: string, params?: Record<string, string | number | null | undefined>) {
   const query = new URLSearchParams();
   for (const [k, v] of Object.entries(params ?? {})) if (v !== null && v !== undefined && v !== '') query.set(k, String(v));

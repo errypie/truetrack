@@ -208,6 +208,40 @@ def parse_query(query: str) -> tuple[list[str], str]:
     return [], f'text ~ "{text}" ORDER BY updated DESC'
 
 
+def linked_keys(raw: dict) -> list[str]:
+    """Ключи задач, связанных с карточкой: Issue Links в обе стороны и подзадачи."""
+    fields = raw.get("fields") or {}
+    keys = [(link.get("outwardIssue") or link.get("inwardIssue") or {}).get("key") for link in fields.get("issuelinks") or []]
+    keys += [sub.get("key") for sub in fields.get("subtasks") or []]
+    return list(dict.fromkeys(k.upper() for k in keys if k))
+
+
+def issue_to_task(issue: dict, server: str) -> dict:
+    """Карточка Jira в формате задачи снимка — тот же, что у задач СберТрека."""
+    from .parsing import CATEGORIES, status_group
+    kind = issue.get("type") or ""
+    status = issue.get("status") or ""
+    group = {"new": "todo", "done": "done"}.get(issue.get("statusCategory") or "")
+    if not group:
+        named = status_group(status)
+        group = named if named in ("review", "progress") or issue.get("statusCategory") != "indeterminate" else "progress"
+    attributes = {}
+    for code, name, value in (("labels", "Метки", ", ".join(issue.get("labels") or [])),
+                              ("components", "Компоненты", ", ".join(issue.get("components") or [])),
+                              ("reporter", "Автор в Jira", issue.get("reporter") or ""),
+                              ("jira_server", "Сервер Jira", server)):
+        if value:
+            attributes[code] = {"name": name, "value": value}
+    return {
+        "key": issue["key"], "title": issue.get("summary") or "", "kind": kind,
+        "category": CATEGORIES.get(kind.casefold(), "other"), "status": status, "statusGroup": group,
+        "priority": issue.get("priority") or "", "assignee": issue.get("assignee") or "", "author": issue.get("reporter") or "",
+        "created": (issue.get("created") or "")[:10], "description": issue.get("description") or "",
+        "attributes": attributes, "fixVersion": ", ".join(issue.get("fixVersions") or []),
+        "jiraKeys": [issue["key"]], "missing": bool(issue.get("missing")), "url": issue.get("url"), "source": "jira",
+    }
+
+
 def missing_issue(key: str, base: str) -> dict:
     return {"key": key, "missing": True, "url": f"{base}/browse/{key}"}
 
@@ -298,6 +332,16 @@ class JiraClient:
             if not page or len(issues) >= int(data.get("total") or 0):
                 break
         return issues
+
+    def release(self, key: str) -> tuple[dict, list[str]] | None:
+        """Карточка релиза и ключи связанных с ней задач; None — такой задачи на сервере нет."""
+        try:
+            raw = self.get(f"/rest/api/2/issue/{quote(key)}", {"fields": FIELDS + ",subtasks"})
+        except JiraError as error:
+            if error.status in (400, 404):
+                return None
+            raise
+        return normalize_issue(raw, self.base), linked_keys(raw)
 
     def issues(self, keys: list[str]) -> dict[str, dict]:
         """{key: карточка}; несуществующие и недоступные ключи — с missing=True."""

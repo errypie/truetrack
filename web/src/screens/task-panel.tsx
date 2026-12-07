@@ -140,7 +140,7 @@ export function TaskPanel({ task, list, all, snapshotId, jira, summarizing, onCl
             <span className={task.assignee ? 'text-fill' : 'text-late'}>{task.assignee || 'Без исполнителя'}</span>
             {task.jiraKeys.map((k) => <CopyCode key={k} value={k} />)}
           </div>
-          {task.missing && <p className="mt-3 text-sm text-muted">Задача есть в связях релиза, но СберТрек не вернул её карточку. Ответ виден в журнале.</p>}
+          {task.missing && <p className="mt-3 text-sm text-muted">{task.source === 'jira' ? 'Задача связана с релизом, но Jira её не вернула: ключа нет или у токена нет доступа.' : 'Задача есть в связях релиза, но СберТрек не вернул её карточку.'} Ответ виден в журнале.</p>}
 
           <AnalysisBlock key={`a-${task.key}`} task={task} />
           {task.category === 'story' && !task.missing && <SummaryBlock task={task} snapshotId={snapshotId} busy={summarizing === task.key} />}
@@ -169,7 +169,7 @@ export function TaskPanel({ task, list, all, snapshotId, jira, summarizing, onCl
         {task.url && (
           <footer className="border-t border-line px-5 py-3 sm:px-7">
             <a href={task.url} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-11 items-center gap-2 rounded-[14px] bg-accent px-4 font-semibold text-ink">
-              Открыть в СберТреке <ExternalIcon />
+              Открыть в {task.source === 'jira' ? 'Jira' : 'СберТреке'} <ExternalIcon />
             </a>
           </footer>
         )}

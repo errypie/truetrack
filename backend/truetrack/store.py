@@ -78,6 +78,7 @@ MIGRATIONS = (
     ("answers", "status", "TEXT NOT NULL DEFAULT 'done'"),
     ("answers", "result", "TEXT"),
     ("answers", "error", "TEXT"),
+    ("snapshots", "source", "TEXT NOT NULL DEFAULT 'sbertrack'"),
 )
 
 DEFAULT_PROMPT = ("Обзор безопасности",
@@ -121,11 +122,11 @@ class Store:
 
     # Снимки
     def add_snapshot(self, origin: str, tenant: str, release: str, tasks: list, stats: dict,
-                     fetched_at: str | None = None) -> int:
+                     fetched_at: str | None = None, source: str = "sbertrack") -> int:
         with self.db() as db:
             return db.execute(
-                "INSERT INTO snapshots(origin, tenant, release, fetched_at, stats, tasks) VALUES (?,?,?,?,?,?)",
-                (origin, tenant, release, fetched_at or now(), json.dumps(stats), json.dumps(tasks, ensure_ascii=False)),
+                "INSERT INTO snapshots(origin, tenant, release, fetched_at, stats, tasks, source) VALUES (?,?,?,?,?,?,?)",
+                (origin, tenant, release, fetched_at or now(), json.dumps(stats), json.dumps(tasks, ensure_ascii=False), source),
             ).lastrowid
 
     def snapshot(self, snapshot_id: int, origin: str, tenant: str) -> dict | None:
@@ -134,23 +135,25 @@ class Store:
                              (snapshot_id, origin, tenant)).fetchone()
         if not row:
             return None
-        return {"id": row["id"], "release": row["release"], "fetchedAt": row["fetched_at"],
+        return {"id": row["id"], "release": row["release"], "source": row["source"], "fetchedAt": row["fetched_at"],
                 "stats": json.loads(row["stats"]), "tasks": json.loads(row["tasks"])}
 
-    def latest_snapshot_id(self, origin: str, tenant: str, release: str) -> int | None:
+    def latest_snapshot_id(self, origin: str, tenant: str, release: str, source: str = "sbertrack") -> int | None:
         with self.db() as db:
-            row = db.execute("SELECT max(id) AS id FROM snapshots WHERE origin=? AND tenant=? AND release=?",
-                             (origin, tenant, release)).fetchone()
+            row = db.execute("SELECT max(id) AS id FROM snapshots WHERE origin=? AND tenant=? AND release=? AND source=?",
+                             (origin, tenant, release, source)).fetchone()
         return row["id"]
 
     def releases(self, origin: str, tenant: str) -> list[dict]:
         with self.db() as db:
-            rows = db.execute("SELECT id, release, fetched_at, stats, tasks FROM snapshots "
+            rows = db.execute("SELECT id, release, source, fetched_at, stats, tasks FROM snapshots "
                               "WHERE origin=? AND tenant=? ORDER BY id DESC", (origin, tenant)).fetchall()
-        result: dict[str, dict] = {}
+        result: dict[tuple, dict] = {}
         for row in rows:
             tasks = json.loads(row["tasks"])
-            entry = result.setdefault(row["release"], {"release": row["release"], "snapshots": []})
+            entry = result.setdefault((row["release"], row["source"]), {"release": row["release"], "source": row["source"],
+                                                                        "jiraServer": json.loads(row["stats"]).get("jiraServer", ""),
+                                                                        "snapshots": []})
             entry["snapshots"].append({
                 "id": row["id"], "fetchedAt": row["fetched_at"], "total": len(tasks),
                 "done": sum(t["statusGroup"] == "done" for t in tasks),
@@ -158,10 +161,10 @@ class Store:
             })
         return list(result.values())
 
-    def delete_release(self, origin: str, tenant: str, release: str) -> int:
+    def delete_release(self, origin: str, tenant: str, release: str, source: str = "sbertrack") -> int:
         with self.db() as db:
-            return db.execute("DELETE FROM snapshots WHERE origin=? AND tenant=? AND release=?",
-                              (origin, tenant, release)).rowcount
+            return db.execute("DELETE FROM snapshots WHERE origin=? AND tenant=? AND release=? AND source=?",
+                              (origin, tenant, release, source)).rowcount
 
     # Промпты
     def prompts(self) -> list[dict]:
