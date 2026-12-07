@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { ChevronDown, ExternalIcon, RefreshIcon } from '../icons';
+import { ChevronDown, ExternalIcon, RefreshIcon, SearchIcon } from '../icons';
 import { api, errorText, type JiraIssue, type JiraView, type StatusGroup, type Task } from '../lib/api';
 import { href } from '../lib/router';
 import { formatDate, formatWhen } from '../lib/tasks';
@@ -9,6 +9,15 @@ import { Button, Chip, cx, Empty, Notice, StatusPill } from '../ui';
 
 export const jiraGroup = (issue: JiraIssue): StatusGroup =>
   issue.statusCategory === 'new' ? 'todo' : issue.statusCategory === 'indeterminate' ? 'progress' : issue.statusCategory === 'done' ? 'done' : 'other';
+
+/** Всё, что ищется в карточках Jira: ключ, название, описание, метки, компоненты, fix version, связи, комментарии. */
+export function jiraSearchText(issues: (JiraIssue | undefined)[]) {
+  return issues.filter((i): i is JiraIssue => !!i && !i.missing).map((i) => [
+    i.key, i.summary, i.description, i.status, i.assignee, i.reporter, i.type,
+    ...(i.labels ?? []), ...(i.components ?? []), ...(i.fixVersions ?? []),
+    ...(i.links ?? []).flatMap((l) => [l.key, l.summary]), ...(i.comments ?? []).map((c) => c.body),
+  ].join(' ')).join(' ');
+}
 
 /** Обновление карточек Jira по снимку; ответ сразу кладём в кэш запроса. */
 export function useRefreshJira(snapshotId: number) {
@@ -33,7 +42,7 @@ export function JiraBar({ snapshotId, view }: { snapshotId: number; view: JiraVi
     if (!view.keys.length) return null;
     return (
       <p className="mb-4 rounded-card bg-card px-4 py-3 text-sm text-muted">
-        В задачах {view.keys.length} ссылок на Jira. <a className="text-accent" href={href('/settings')}>Подключи Jira в настройках</a>, чтобы видеть их карточки.
+        В задачах {view.keys.length} ссылок на Jira. <a className="text-accent" href={href('/settings')}>Как подключить Jira</a> — адреса и токены задаются в конфиге.
       </p>
     );
   }
@@ -42,19 +51,21 @@ export function JiraBar({ snapshotId, view }: { snapshotId: number; view: JiraVi
   return (
     <div className="mb-4 rounded-card bg-card px-4 py-3">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
-        <span><span className="font-medium">Jira</span>{view.demo && <span className="text-muted"> · демо</span>}</span>
+        <span><span className="font-medium">Jira</span>{view.demo ? <span className="text-muted"> · демо</span>
+          : view.servers.length > 1 && <span className="text-muted"> · серверов {view.servers.filter((s) => !s.error).length}</span>}</span>
         <span className="text-muted">связанных {loaded} из {view.keys.length}{view.release ? ` · по JQL ${view.release.keys.length}` : ''}</span>
         {stamp && <span className="text-muted">обновлено {formatWhen(stamp)}</span>}
         <Button kind="plain" className="!min-h-9 sm:ml-auto" onClick={() => refresh.mutate()} busy={refresh.isPending}><RefreshIcon /> Обновить из Jira</Button>
       </div>
       {refresh.isError && <div className="mt-2"><Notice>{errorText(refresh.error)}</Notice></div>}
+      {!refresh.isError && view.errors.length > 0 && <div className="mt-2"><Notice>Не все серверы ответили. {view.errors.join(' · ')}</Notice></div>}
     </div>
   );
 }
 
 function Meta({ issue }: { issue: JiraIssue }) {
   const rows: [string, string][] = [
-    ['Тип', issue.type ?? ''], ['Исполнитель', issue.assignee ?? ''], ['Автор', issue.reporter ?? ''], ['Приоритет', issue.priority ?? ''],
+    ['Сервер', issue.server ?? ''], ['Тип', issue.type ?? ''], ['Исполнитель', issue.assignee ?? ''], ['Автор', issue.reporter ?? ''], ['Приоритет', issue.priority ?? ''],
     ['Fix version', issue.fixVersions?.join(', ') ?? ''], ['Компоненты', issue.components?.join(', ') ?? ''],
     ['Метки', issue.labels?.join(', ') ?? ''], ['Решение', issue.resolution ?? ''],
     ['Обновлена', issue.updated ? formatDate(issue.updated) : ''],
@@ -156,7 +167,7 @@ export function JiraSection({ task, view, snapshotId, known, onKey }: {
             {pending.map((k) => <CopyCode key={k} value={k} />)}
             {view?.enabled
               ? <Button kind="ghost" className="!min-h-8 !px-2.5 !text-[13px] sm:ml-auto" onClick={() => refresh.mutate()} busy={refresh.isPending}>Загрузить из Jira</Button>
-              : <a className="text-[13px] text-accent sm:ml-auto" href={href('/settings')}>Подключить Jira</a>}
+              : <a className="text-[13px] text-accent sm:ml-auto" href={href('/settings')}>Как подключить Jira</a>}
             {refresh.isError && <div className="w-full"><Notice>{errorText(refresh.error)}</Notice></div>}
           </div>
         )}
@@ -170,9 +181,10 @@ type Show = 'all' | 'only' | 'missing';
 /** Сверка релиза с Jira: что связано, что есть только в Jira, на что Jira не ответила. */
 export function JiraReleaseView({ tasks, view, snapshotId, onOpen }: { tasks: Task[]; view: JiraView | undefined; snapshotId: number; onOpen: (t: Task) => void }) {
   const [show, setShow] = useState<Show>('all');
+  const [query, setQuery] = useState('');
   if (!view) return null;
   if (!view.enabled) {
-    return <Empty title="Jira не подключена" text="Укажи адрес Jira и Personal Access Token в настройках."><a className="text-accent" href={href('/settings')}>В настройки</a></Empty>;
+    return <Empty title="Jira не подключена" text="Адреса и токены Jira задаются в конфиге — в настройках есть шаблон."><a className="text-accent" href={href('/settings')}>В настройки</a></Empty>;
   }
   const byJira = new Map<string, Task[]>();
   tasks.forEach((t) => t.jiraKeys.forEach((k) => byJira.set(k, [...(byJira.get(k) ?? []), t])));
@@ -180,7 +192,9 @@ export function JiraReleaseView({ tasks, view, snapshotId, onOpen }: { tasks: Ta
   const loaded = keys.filter((k) => view.issues[k]);
   const only = loaded.filter((k) => !byJira.has(k));
   const missing = view.keys.filter((k) => view.issues[k]?.missing);
-  const shown = (show === 'only' ? only : show === 'missing' ? missing : loaded).map((k) => view.issues[k]!);
+  const q = query.trim().toLocaleLowerCase('ru');
+  const shown = (show === 'only' ? only : show === 'missing' ? missing : loaded).map((k) => view.issues[k]!)
+    .filter((i) => !q || `${jiraSearchText([i])} ${i.key} ${(byJira.get(i.key) ?? []).map((t) => `${t.key} ${t.title}`).join(' ')}`.toLocaleLowerCase('ru').includes(q));
 
   return (
     <>
@@ -190,6 +204,11 @@ export function JiraReleaseView({ tasks, view, snapshotId, onOpen }: { tasks: Ta
       ) : (
         <>
           {!view.release && <p className="mb-3 text-sm text-muted">Чтобы найти задачи Jira, которых нет в СберТреке, задай JQL релиза в <a className="text-accent" href={href('/settings')}>настройках</a>.</p>}
+          <label className="relative mb-3 block max-w-md">
+            <SearchIcon className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-muted" />
+            <input className="field !bg-card !pl-10" type="search" placeholder="Ключ, название, описание, метки, комментарии" aria-label="Поиск по Jira"
+              value={query} onChange={(e) => setQuery(e.target.value)} />
+          </label>
           <div className="-mx-4 mb-4 flex gap-2 overflow-x-auto px-4 no-bar sm:mx-0 sm:flex-wrap sm:px-0">
             <Chip on={show === 'all'} onClick={() => setShow('all')} count={loaded.length}>Все</Chip>
             {view.release && <Chip on={show === 'only'} onClick={() => setShow('only')} count={only.length} dot="var(--color-s-review)">Только в Jira</Chip>}
@@ -206,6 +225,7 @@ export function JiraReleaseView({ tasks, view, snapshotId, onOpen }: { tasks: Ta
                       <CopyCode value={issue.key} className="!text-text" />
                       {!issue.missing && <StatusPill group={jiraGroup(issue)} status={issue.status ?? ''} />}
                       {issue.type && <span className="text-xs text-muted">{issue.type}</span>}
+                      {view.servers.length > 1 && issue.server && <span className="rounded-md bg-line px-1.5 text-xs text-fill">{issue.server}</span>}
                       <a href={issue.url} target="_blank" rel="noopener noreferrer" aria-label={`Открыть ${issue.key} в Jira`} className="ml-auto text-muted hover:text-accent"><ExternalIcon /></a>
                     </div>
                     <p className={cx('mt-1 font-medium', issue.missing && 'text-muted italic')}>{issue.missing ? 'Jira не вернула задачу: ключа нет или нет доступа' : issue.summary}</p>

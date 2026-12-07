@@ -5,6 +5,7 @@
 import os
 import re
 import ssl
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import quote, urlsplit
@@ -19,8 +20,9 @@ SEARCH_LIMIT = 500
 COMMENTS = 5
 FIELDS = ("summary,status,issuetype,priority,assignee,reporter,created,updated,resolution,"
           "fixVersions,labels,components,description,issuelinks,comment")
-ENV_TOKEN = "TRUETRACK_JIRA_TOKEN"
-ENV_URL = "TRUETRACK_JIRA_URL"
+ENV_PREFIX = "TRUETRACK_JIRA"
+# TRUETRACK_JIRA_URL — сервер без номера; TRUETRACK_JIRA_<ID>_URL — любой следующий (ID: 1, 2, MAIN, SEC…).
+_VAR = re.compile(r"^TRUETRACK_JIRA_(?:([A-Z0-9]+)_)?(URL|TOKEN|NAME|PROJECTS|JQL|CA)$")
 
 
 class JiraError(Exception):
@@ -44,7 +46,7 @@ def normalize_base(url: str) -> str:
 
 
 def read_env(home: Path) -> dict[str, str]:
-    """Переменные окружения поверх <home>/.env (строки KEY=VALUE, # — комментарий)."""
+    """Переменные TRUETRACK_JIRA* из окружения поверх <home>/.env (строки KEY=VALUE, # — комментарий)."""
     values: dict[str, str] = {}
     try:
         lines = (home / ".env").read_text(encoding="utf-8").splitlines()
@@ -55,12 +57,63 @@ def read_env(home: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         name, value = line.split("=", 1)
-        name = name.strip().removeprefix("export ").strip()
-        values[name] = value.strip().strip('"').strip("'")
-    for name in (ENV_TOKEN, ENV_URL):
-        if os.environ.get(name):
-            values[name] = os.environ[name]
+        value = value.strip()
+        if value[:1] in "\"'" and value[:1] and value.endswith(value[0]) and len(value) > 1:
+            value = value[1:-1]
+        elif " #" in value:  # комментарий в конце строки без кавычек
+            value = value.split(" #", 1)[0].rstrip()
+        values[name.strip().removeprefix("export ").strip()] = value
+    values.update({k: v for k, v in os.environ.items() if k.startswith(ENV_PREFIX) and v})
     return values
+
+
+@dataclass
+class JiraServer:
+    id: str
+    name: str
+    base: str
+    token: str | None = field(default=None, repr=False)
+    projects: tuple[str, ...] = ()
+    release_jql: str = ""
+    ca_file: str | None = None
+    error: str | None = None
+
+    def info(self) -> dict:
+        return {"id": self.id, "name": self.name, "base": self.base, "projects": list(self.projects),
+                "releaseJql": self.release_jql, "caFile": self.ca_file, "hasToken": bool(self.token), "error": self.error}
+
+    def serves(self, key: str) -> bool:
+        return key.rsplit("-", 1)[0] in self.projects
+
+
+def load_servers(home: Path, check_ca=None) -> list[JiraServer]:
+    """Серверы Jira из конфига. Сервер с ошибкой в настройках попадает в список с error и не опрашивается."""
+    grouped: dict[str, dict[str, str]] = {}
+    for name, value in read_env(home).items():
+        if m := _VAR.match(name):
+            grouped.setdefault(m.group(1) or "", {})[m.group(2)] = value.strip()
+    servers = []
+    for sid in sorted(grouped, key=lambda i: (i != "", i.zfill(8))):
+        conf = grouped[sid]
+        if not conf.get("URL"):
+            continue
+        label = f"TRUETRACK_JIRA_{sid + '_' if sid else ''}"
+        server = JiraServer(id=sid or "default", name=conf.get("NAME") or (f"Jira {sid}" if sid else "Jira"),
+                            base=conf["URL"], token=conf.get("TOKEN") or None,
+                            projects=tuple(p.strip().upper() for p in re.split(r"[,\s;]+", conf.get("PROJECTS", "")) if p.strip()),
+                            release_jql=conf.get("JQL", ""))
+        try:
+            server.base = normalize_base(server.base)
+            if conf.get("CA"):
+                server.ca_file = check_ca(conf["CA"]) if check_ca else conf["CA"]
+            if server.release_jql and "{release}" not in server.release_jql:
+                raise ValueError(f"В {label}JQL нужен шаблон {{release}}.")
+            if not server.token:
+                raise ValueError(f"Нет токена: задай {label}TOKEN.")
+        except ValueError as error:
+            server.error = str(error)
+        servers.append(server)
+    return servers
 
 
 # --- разбор ответа -----------------------------------------------------------

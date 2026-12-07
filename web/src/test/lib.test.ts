@@ -30,3 +30,16 @@ describe('insight filters', () => {
     expect(applyFilters(tasks, readFilters(new URLSearchParams('fav=1'))).map((t) => t.key)).toEqual(['A-1']);
   });
 });
+
+describe('jira search', () => {
+  it('finds tasks by Jira key and Jira card text', () => {
+    const tasks = [
+      task({ key: 'A-1', jiraKeys: ['JRA-7'], jiraText: 'JRA-7 Маскирование ПДн в логах шлюза' }),
+      task({ key: 'A-2' }),
+    ];
+    const f = (q: string) => applyFilters(tasks, readFilters(new URLSearchParams({ q }))).map((t) => t.key);
+    expect(f('jra-7')).toEqual(['A-1']);
+    expect(f('пдн')).toEqual(['A-1']);
+    expect(f('нет такого')).toEqual([]);
+  });
+});

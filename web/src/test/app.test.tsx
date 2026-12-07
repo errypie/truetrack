@@ -7,7 +7,7 @@ import { createClient } from '../lib/queries';
 const status = {
   mode: 'demo', tracker: { origin: 'https://demo', tenant: 'demo', hasCookie: true, caFile: null },
   demoRelease: 'DEMO-42', gigacode: { base: 'http://127.0.0.1:8765/v1', hasToken: false },
-  jira: { base: null, baseFromEnv: false, caFile: null, releaseJql: '', hasToken: false, tokenSource: null, demo: true },
+  jira: { servers: [{ id: 'demo', name: 'Jira (демо)', base: 'https://jira.demo.truetrack.local', projects: [], releaseJql: '', caFile: null, hasToken: true, error: null }], demo: true, envFile: '/home/u/.truetrack/.env' },
 };
 const responses: Record<string, unknown> = {
   '/api/status': status, '/api/releases': [], '/api/runs': [], '/api/prompts': [], '/api/journal': [],

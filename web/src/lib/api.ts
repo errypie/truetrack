@@ -22,6 +22,8 @@ export interface Task {
   favorite?: boolean;
   analysis?: Analysis;
   summary?: StorySummary;
+  /** Текст связанных карточек Jira — для поиска. */
+  jiraText?: string;
 }
 
 export interface Status {
@@ -31,12 +33,13 @@ export interface Status {
   gigacode: { base: string; hasToken: boolean };
   jira: JiraStatus;
 }
-export interface JiraStatus {
-  base: string | null; baseFromEnv: boolean; caFile: string | null; releaseJql: string;
-  hasToken: boolean; tokenSource: 'memory' | 'env' | null; demo: boolean;
+export interface JiraServer {
+  id: string; name: string; base: string; projects: string[]; releaseJql: string; caFile: string | null; hasToken: boolean; error: string | null;
 }
+export interface JiraStatus { servers: JiraServer[]; demo: boolean; envFile: string }
+export interface JiraCheck { id: string; name: string; base: string; ok: boolean; user: string | null; error: string | null }
 export interface JiraIssue {
-  key: string; url: string; missing: boolean; fetchedAt?: string;
+  key: string; url: string; missing: boolean; fetchedAt?: string; server?: string;
   summary?: string; type?: string; status?: string; statusCategory?: string; priority?: string;
   assignee?: string; reporter?: string; created?: string; updated?: string; resolution?: string;
   fixVersions?: string[]; labels?: string[]; components?: string[]; description?: string;
@@ -44,7 +47,7 @@ export interface JiraIssue {
   comments?: { author: string; created: string; body: string }[]; commentCount?: number;
 }
 export interface JiraView {
-  enabled: boolean; demo: boolean; base: string | null; keys: string[];
+  enabled: boolean; demo: boolean; servers: JiraServer[]; errors: string[]; keys: string[];
   issues: Record<string, JiraIssue>; release: { jql: string; keys: string[]; fetchedAt: string } | null;
 }
 
@@ -140,8 +143,7 @@ export const api = {
   stopSummaries: () => request<unknown>('POST', '/api/summaries/stop'),
   resumeRun: (id: number) => request<RunReport>('POST', `/api/runs/${id}/resume`),
   stopRun: (id: number) => request<unknown>('POST', `/api/runs/${id}/stop`),
-  setJira: (p: { base: string; caFile: string; releaseJql: string; token?: string; clearToken?: boolean }) => request<Status>('PUT', '/api/jira', p),
-  checkJira: () => request<{ user: string; base: string }>('POST', '/api/jira/check'),
+  checkJira: () => request<JiraCheck[]>('POST', '/api/jira/check'),
   jira: (snapshotId: number) => request<JiraView>('GET', `/api/snapshots/${snapshotId}/jira`),
   refreshJira: (snapshotId: number) => request<JiraView>('POST', `/api/snapshots/${snapshotId}/jira`),
   journal: (after: number) => request<JournalEvent[]>('GET', `/api/journal?after=${after}`),

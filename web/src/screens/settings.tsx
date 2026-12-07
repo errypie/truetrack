@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { PlusIcon, TrashIcon } from '../icons';
 import { api, errorText, type Prompt, type Status } from '../lib/api';
 import { usePrompts, useStatus, useStatusMutation } from '../lib/queries';
-import { Button, Card, Field, Loaded, Notice, PageHeader } from '../ui';
+import { Button, Card, cx, Field, Loaded, Notice, PageHeader } from '../ui';
 import { CookieCard } from './connection';
 
 function Section({ title, sub, children }: { title: string; sub?: ReactNode; children: ReactNode }) {
@@ -70,52 +70,66 @@ function GigaCodeForm({ status }: { status: Status }) {
   );
 }
 
+const JIRA_TEMPLATE = `# Первая Jira
+TRUETRACK_JIRA_NAME=Jira
+TRUETRACK_JIRA_URL=https://jira.example
+TRUETRACK_JIRA_TOKEN=первый-PAT
+TRUETRACK_JIRA_JQL=fixVersion = "{release}"
+
+# Вторая Jira (номер 2 — любой: 2, 3, SEC…)
+TRUETRACK_JIRA_2_NAME=Jira ИБ
+TRUETRACK_JIRA_2_URL=https://jira2.example/jira
+TRUETRACK_JIRA_2_TOKEN=второй-PAT
+TRUETRACK_JIRA_2_PROJECTS=SEC, RISK
+# TRUETRACK_JIRA_2_CA=/путь/к/corp-ca.pem`;
+
 function JiraForm({ status }: { status: Status }) {
   const j = status.jira;
-  const [base, setBase] = useState(j.baseFromEnv ? '' : j.base ?? '');
-  const [caFile, setCaFile] = useState(j.caFile ?? '');
-  const [jql, setJql] = useState(j.releaseJql);
-  const [token, setToken] = useState('');
-  const save = useStatusMutation(({ clear }: { clear: boolean }) =>
-    api.setJira({ base, caFile, releaseJql: jql, token: clear ? undefined : token, clearToken: clear }));
-  const check = useMutation({ mutationFn: api.checkJira });
-  const tokenLabel = j.tokenSource === 'env' ? 'Токен взят из .env' : j.tokenSource === 'memory' ? 'Токен задан (в памяти)' : 'Personal Access Token';
+  const client = useQueryClient();
+  // Конфиг перечитывается сервером при каждом запросе — после проверки обновляем и список серверов.
+  const check = useMutation({ mutationFn: api.checkJira, onSettled: () => { void client.invalidateQueries({ queryKey: ['status'] }); } });
+  const results = new Map(check.data?.map((r) => [r.id, r]));
   return (
-    <Section title="Jira" sub={<>Jira Server / Data Center, Personal Access Token (<code className="font-mono">Authorization: Bearer</code>).
-      Надёжнее держать токен в <code className="font-mono">~/.truetrack/.env</code> строкой <code className="font-mono">TRUETRACK_JIRA_TOKEN=…</code> — он не попадает ни в базу, ни в репозиторий.
-      Токен из этого поля живёт только в памяти до перезапуска.</>}>
-      <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate({ clear: false }, { onSuccess: () => setToken('') }); }}>
-        <Field label="HTTPS-адрес Jira" hint={j.baseFromEnv ? `Сейчас из TRUETRACK_JIRA_URL: ${j.base}` : 'Корень Jira, например https://jira.example или https://host/jira'}>
-          <input className="field" value={base} onChange={(e) => setBase(e.target.value)} placeholder="https://jira.example" spellCheck={false} />
-        </Field>
-        <Field label={tokenLabel} hint={j.tokenSource === 'env' ? 'Введённый здесь токен заменит его до перезапуска.' : undefined}>
-          <input className="field" type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off"
-            placeholder={j.hasToken ? 'Новый, чтобы заменить' : ''} />
-        </Field>
-        <div className="sm:col-span-2">
-          <Field label="JQL задач релиза (необязательно)"
-            hint={<>{'{release}'} заменится на ключ релиза. Например <code className="font-mono">fixVersion = "{'{release}'}"</code> или <code className="font-mono">labels = "{'{release}'}"</code>. Покажет задачи Jira, которых нет в СберТреке.</>}>
-            <input className="field font-mono text-[13px]" value={jql} onChange={(e) => setJql(e.target.value)} placeholder={'fixVersion = "{release}"'} spellCheck={false} />
-          </Field>
-        </div>
-        <div className="sm:col-span-2">
-          <Field label="Корпоративный CA-сертификат (необязательно)" hint="PEM-файл. Пусто — тот же, что у СберТрека, или системные сертификаты.">
-            <input className="field font-mono text-[13px]" value={caFile} onChange={(e) => setCaFile(e.target.value)} placeholder="/home/user/certs/corp-ca.pem" spellCheck={false} autoComplete="off" />
-          </Field>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-          <Button type="submit" busy={save.isPending}>Сохранить</Button>
-          <Button kind="plain" onClick={() => check.mutate()} busy={check.isPending} disabled={!j.base && !j.demo}>Проверить подключение</Button>
-          {j.tokenSource === 'memory' && <Button kind="ghost" onClick={() => save.mutate({ clear: true })}>Удалить токен из памяти</Button>}
-        </div>
-      </form>
-      {save.isError && <div className="mt-3"><Notice>{errorText(save.error)}</Notice></div>}
+    <Section title="Jira" sub={<>Jira Server / Data Center, Personal Access Token, только чтение. Серверы и токены задаются в конфиге
+      <code className="mx-1 font-mono text-text">{j.envFile}</code>— токены не попадают ни в базу, ни в репозиторий. Конфиг перечитывается при каждом запросе, перезапуск не нужен.</>}>
+      {j.servers.length > 0 && !j.demo ? (
+        <ul className="space-y-2">
+          {j.servers.map((s) => {
+            const r = results.get(s.id);
+            return (
+              <li key={s.id} className="rounded-2xl bg-bg/60 p-4 text-sm">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-medium">{s.name}</span>
+                  <span className="font-mono text-[13px] text-fill">{s.base}</span>
+                  <span className={cx('ml-auto text-[13px]', s.error || r?.error ? 'text-late' : r?.ok ? 'text-accent' : 'text-muted')}>
+                    {s.error ? 'Ошибка в конфиге' : r ? (r.ok ? `Подключено: ${r.user}` : 'Нет связи') : s.hasToken ? 'Токен задан' : 'Нет токена'}
+                  </span>
+                </div>
+                <p className="mt-1 text-[13px] text-muted">
+                  {s.projects.length ? `Проекты: ${s.projects.join(', ')}` : 'Проекты не указаны — ключи, не найденные на других серверах, ищутся здесь'}
+                  {s.releaseJql && <> · JQL релиза: <code className="font-mono">{s.releaseJql}</code></>}
+                  {s.caFile && <> · CA: <code className="font-mono">{s.caFile}</code></>}
+                </p>
+                {(s.error ?? r?.error) && <p className="mt-1 text-[13px] text-late">{s.error ?? r?.error}</p>}
+              </li>
+            );
+          })}
+        </ul>
+      ) : <p className="text-sm text-muted">{j.demo ? 'В конфиге нет Jira — в деморежиме работает вымышленная Jira.' : 'В конфиге нет Jira.'}</p>}
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Button kind="plain" onClick={() => check.mutate()} busy={check.isPending}>Проверить подключение</Button>
+      </div>
       {check.isError && <div className="mt-3"><Notice>{errorText(check.error)}</Notice></div>}
-      {check.isSuccess && <p className="mt-3 text-sm text-accent" role="status">Подключено: {check.data.user} · {check.data.base}</p>}
-      <p className="mt-4 text-sm text-muted">
-        {j.demo ? 'Сейчас деморежим: без адреса используется вымышленная Jira.'
-          : j.base ? `Сейчас: ${j.base}${j.hasToken ? '' : ' · токена нет'}` : 'Jira не подключена.'}
-      </p>
+      {j.demo && check.data?.[0]?.ok && <p className="mt-3 text-sm text-accent" role="status">Подключено: {check.data[0].user}</p>}
+      <details className="mt-4 text-sm">
+        <summary className="cursor-pointer text-fill hover:text-text">Шаблон конфига для двух Jira</summary>
+        <pre className="mt-2 overflow-x-auto rounded-[12px] bg-bg/60 p-3 font-mono text-[13px] text-fill">{JIRA_TEMPLATE}</pre>
+        <ul className="mt-2 list-disc space-y-1 pl-5 text-muted">
+          <li><code className="font-mono">PROJECTS</code> — ключи проектов, которые живут на этом сервере. Остальные ключи ищутся по серверам по порядку.</li>
+          <li><code className="font-mono">JQL</code> — необязательный запрос задач релиза, <code className="font-mono">{'{release}'}</code> заменится на ключ релиза.</li>
+          <li>Переменные окружения с теми же именами важнее файла.</li>
+        </ul>
+      </details>
     </Section>
   );
 }
@@ -186,7 +200,7 @@ export function SettingsScreen() {
             <CookieCard status={s} compact />
             <GigaCodeForm status={s} />
             <Prompts />
-            <JiraForm key={`${s.jira.base ?? ''}|${s.jira.caFile ?? ''}|${s.jira.releaseJql}`} status={s} />
+            <JiraForm status={s} />
           </div>
         )}
       </Loaded>

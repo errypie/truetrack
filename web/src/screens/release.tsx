@@ -13,7 +13,7 @@ import { BoardView } from './board';
 import { CompareView } from './compare';
 import { Dashboard } from './dashboard';
 import { FilterBar } from './filters';
-import { JiraBar, JiraReleaseView } from './jira';
+import { JiraBar, JiraReleaseView, jiraSearchText } from './jira';
 import { ListView } from './list';
 import { TaskPanel } from './task-panel';
 
@@ -85,10 +85,14 @@ export function ReleaseScreen({ release }: { release: string }) {
 function useRichTasks(snapshot: Snapshot): [Task[], Insights | undefined] {
   const favorites = useFavorites().data;
   const insights = useInsights(snapshot.id).data;
+  const jira = useJira(snapshot.id).data;
   const tasks = useMemo(() => {
     const fav = new Set(favorites);
-    return snapshot.tasks.map((t) => ({ ...t, favorite: fav.has(t.key), analysis: insights?.analysis[t.key], summary: insights?.summaries[t.key] }));
-  }, [snapshot, favorites, insights]);
+    return snapshot.tasks.map((t) => ({
+      ...t, favorite: fav.has(t.key), analysis: insights?.analysis[t.key], summary: insights?.summaries[t.key],
+      jiraText: jira ? jiraSearchText(t.jiraKeys.map((k) => jira.issues[k])) : undefined,
+    }));
+  }, [snapshot, favorites, insights, jira]);
   return [tasks, insights];
 }
 

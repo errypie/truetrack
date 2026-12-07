@@ -34,7 +34,7 @@ export function FilterBar({ tasks, filters, shown }: { tasks: Task[]; filters: F
       <div className="flex flex-wrap items-center gap-2">
         <label className="relative w-full sm:w-auto sm:min-w-60 sm:flex-1 sm:max-w-md">
           <SearchIcon className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-muted" />
-          <input className="field !bg-card !pl-10" type="search" placeholder="Ключ, название или описание" aria-label="Поиск"
+          <input className="field !bg-card !pl-10" type="search" placeholder="Ключ, название, описание или Jira" aria-label="Поиск"
             value={q} onChange={(e) => setQ(e.target.value)} />
         </label>
         {select('Исполнитель', 'assignee', assignees, 'Все исполнители')}

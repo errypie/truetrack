@@ -14,8 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .analysis import DEFAULT_BASE, SERVICE_RETRY_DELAYS, Analyzer, normalize_base
 from .compare import compare
 from .demo import DEMO_RELEASE, DEMO_RELEASES, DemoJira, DemoTracker
-from .jira import ENV_TOKEN, ENV_URL, JiraClient, JiraError, JiraUnauthorized, read_env
-from .jira import normalize_base as normalize_jira_base
+from .jira import JiraClient, JiraError, JiraServer, JiraUnauthorized, load_servers
 from .journal import Journal
 from .parsing import KEY, ParseError, load_release
 from .sbertrack import SberTrackClient, TrackerError, Unauthorized, check_ca_file
@@ -53,7 +52,6 @@ class State:
     summarizer: Summarizer
     tracker: SberTrackClient | DemoTracker | None = None
     gigacode_token: str | None = None
-    jira_token: str | None = None
     ca_error: str | None = None
     lock: Lock = field(default_factory=Lock)
     jira_lock: Lock = field(default_factory=Lock)
@@ -89,14 +87,6 @@ class PromptIn(BaseModel):
 
 class GigaCodeIn(BaseModel):
     base: str = Field(max_length=300)
-    token: str | None = Field(default=None, max_length=4000)
-    clearToken: bool = False
-
-
-class JiraIn(BaseModel):
-    base: str = Field(default="", max_length=300)
-    caFile: str | None = Field(default=None, max_length=1000)
-    releaseJql: str = Field(default="", max_length=1000)
     token: str | None = Field(default=None, max_length=4000)
     clearToken: bool = False
 
@@ -201,67 +191,56 @@ def create_app(config: Config) -> FastAPI:
             "jira": jira_status(),
         }
 
-    # --- Jira --------------------------------------------------------------------
-    def jira_settings() -> dict:
-        return {"base": None, "caFile": None, "releaseJql": "", **(store.get_setting("jira") or {})}
+    # --- Jira: серверы только из конфига (<home>/.env и переменные окружения) -----------
+    def jira_servers() -> list[JiraServer]:
+        servers = load_servers(config.home, check_ca_file)
+        if not servers and state.demo:
+            return [JiraServer(id="demo", name="Jira (демо)", base=DemoJira.base, token="demo", release_jql='fixVersion = "{release}"')]
+        return servers
 
     def jira_status() -> dict:
-        settings, env = jira_settings(), read_env(config.home)
-        token_source = "memory" if state.jira_token else "env" if env.get(ENV_TOKEN) else None
-        base = settings["base"] or env.get(ENV_URL) or None
-        return {"base": base, "baseFromEnv": bool(base and not settings["base"]), "caFile": settings["caFile"],
-                "releaseJql": settings["releaseJql"], "hasToken": bool(token_source), "tokenSource": token_source,
-                "demo": state.demo and not base}
+        servers = jira_servers()
+        return {"servers": [s.info() for s in servers], "demo": any(s.id == "demo" for s in servers),
+                "envFile": str(config.home / ".env")}
 
-    def jira_base() -> str | None:
-        """Адрес, к которому привязан кэш: настроенная Jira или демо."""
-        info = jira_status()
-        if info["demo"]:
-            return DemoJira.base
-        try:
-            return normalize_jira_base(info["base"]) if info["base"] else None
-        except ValueError:
-            return None
-
-    def jira_client() -> JiraClient | DemoJira:
-        info = jira_status()
-        if info["demo"]:
+    def jira_client(server: JiraServer) -> JiraClient | DemoJira:
+        if server.id == "demo":
             return DemoJira(journal)
-        if not info["base"]:
-            raise ApiError(400, "Jira не настроена: укажи адрес в настройках.")
-        token = state.jira_token or read_env(config.home).get(ENV_TOKEN)
-        if not token:
-            raise ApiError(400, f"Нет токена Jira: задай {ENV_TOKEN} в {config.home / '.env'} или введи токен в настройках.")
-        ca_file = info["caFile"] or getattr(state.tracker, "ca_file", None)
-        try:
-            return JiraClient(info["base"], token, journal=journal, ca_file=ca_file, transport=config.jira_transport)
-        except (ValueError, OSError) as error:
-            raise ApiError(400, str(error)) from None
+        return JiraClient(server.base, server.token, journal=journal,
+                          ca_file=server.ca_file or getattr(state.tracker, "ca_file", None), transport=config.jira_transport)
 
-    def jira_call(fn):
-        client = jira_client()
-        try:
-            return fn(client)
-        except JiraUnauthorized as error:
-            if state.jira_token:
-                state.jira_token = None
-                journal.add("Приложение", "Токен Jira удалён из памяти после 401", failed=True)
-            raise ApiError(401, str(error)) from None
-        except JiraError as error:
-            journal.add("Приложение", str(error), failed=True)
-            raise ApiError(502, str(error)) from None
-        finally:
-            client.close()
+    def jira_error(server: JiraServer, error: JiraError) -> str:
+        message = f"{server.name}: {error}"
+        journal.add("Приложение", message, failed=True)
+        return message
 
-    def jira_view(data: dict) -> dict:
-        base = jira_base()
+    def route(servers: list[JiraServer], keys: list[str]) -> list[tuple[JiraServer, list[str]]]:
+        """Ключ идёт на сервер, где указан его проект; ключи без своего сервера — на первый, ненайденные — дальше по списку."""
+        plan = {s.id: [k for k in keys if s.serves(k)] for s in servers}
+        claimed = {k for ks in plan.values() for k in ks}
+        free = [k for k in keys if k not in claimed]
+        return [(s, plan[s.id]) for s in servers], free
+
+    def jira_view(data: dict, errors: list[str] | None = None) -> dict:
+        servers = [s for s in jira_servers() if not s.error]
         keys = sorted({k for t in data["tasks"] for k in t["jiraKeys"]})
-        if base is None:
-            return {"enabled": False, "demo": False, "base": None, "keys": keys, "issues": {}, "release": None}
-        release = store.jira_release(base, data["release"])
-        wanted = keys + [k for k in (release or {}).get("keys", []) if k not in keys]
-        return {"enabled": True, "demo": base == DemoJira.base, "base": base, "keys": keys,
-                "issues": store.jira_issues(base, wanted), "release": release}
+        base = {"servers": [s.info() for s in jira_servers()], "keys": keys, "errors": errors or []}
+        if not servers:
+            return {**base, "enabled": False, "demo": False, "issues": {}, "release": None}
+        releases = [(s, r) for s in servers if (r := store.jira_release(s.base, data["release"]))]
+        wanted = keys + [k for _, r in releases for k in r["keys"] if k not in keys]
+        issues: dict[str, dict] = {}
+        for server in servers:  # найденная карточка важнее «нет такого ключа» с другого сервера
+            for key, issue in store.jira_issues(server.base, wanted).items():
+                issue = {**issue, "server": server.name}
+                if key not in issues or (issues[key]["missing"] and not issue["missing"]):
+                    issues[key] = issue
+        release = None
+        if releases:
+            release = {"jql": "; ".join(f"{s.name}: {r['jql']}" if len(servers) > 1 else r["jql"] for s, r in releases),
+                       "keys": list(dict.fromkeys(k for _, r in releases for k in r["keys"])),
+                       "fetchedAt": max(r["fetchedAt"] for _, r in releases)}
+        return {**base, "enabled": True, "demo": servers[0].id == "demo", "issues": issues, "release": release}
 
     @app.get("/api/status")
     def get_status():
@@ -395,29 +374,23 @@ def create_app(config: Config) -> FastAPI:
             state.gigacode_token = body.token.strip()
         return status()
 
-    @app.put("/api/jira")
-    def put_jira(body: JiraIn):
-        base = body.base.strip()
-        try:
-            base = normalize_jira_base(base) if base else None
-            ca_file = check_ca_file(body.caFile) if (body.caFile or "").strip() else None
-        except ValueError as error:
-            raise ApiError(400, str(error)) from None
-        jql = body.releaseJql.strip()
-        if jql and "{release}" not in jql:
-            raise ApiError(400, "В JQL нужен шаблон {release} — на его место подставится ключ релиза.")
-        store.set_setting("jira", {"base": base, "caFile": ca_file, "releaseJql": jql})
-        if body.clearToken:
-            state.jira_token = None
-        elif body.token and body.token.strip():
-            state.jira_token = body.token.strip()
-        journal.add("Приложение", f"Jira: {base or 'адрес не задан'}" + (" · JQL релиза задан" if jql else ""))
-        return status()
-
     @app.post("/api/jira/check")
     def check_jira():
-        user = jira_call(lambda client: client.myself())
-        return {"user": user["displayName"], "base": jira_base()}
+        result = []
+        for server in jira_servers():
+            item = {"id": server.id, "name": server.name, "base": server.base, "ok": False, "user": None, "error": server.error}
+            if not server.error:
+                client = jira_client(server)
+                try:
+                    item.update(ok=True, user=client.myself()["displayName"])
+                except JiraError as error:
+                    item["error"] = str(error)
+                finally:
+                    client.close()
+            result.append(item)
+        if not result:
+            raise ApiError(400, f"Jira не настроена: добавь TRUETRACK_JIRA_URL и TRUETRACK_JIRA_TOKEN в {config.home / '.env'}.")
+        return result
 
     @app.get("/api/snapshots/{snapshot_id}/jira")
     def snapshot_jira(snapshot_id: int):
@@ -425,28 +398,52 @@ def create_app(config: Config) -> FastAPI:
 
     @app.post("/api/snapshots/{snapshot_id}/jira")
     def refresh_jira(snapshot_id: int):
-        """Карточки Jira по ключам из br_jira и, если задан JQL, все задачи Jira по релизу."""
+        """Карточки по ключам из br_jira со всех серверов и задачи по JQL релиза там, где он задан."""
         data = get_snapshot(snapshot_id)
         keys = sorted({k for t in data["tasks"] for k in t["jiraKeys"]})
-        template = jira_settings()["releaseJql"]
-        if not keys and not template:
-            raise ApiError(400, "В задачах релиза нет ссылок на Jira, а JQL релиза не задан в настройках.")
+        servers = [s for s in jira_servers() if not s.error]
+        if not servers:
+            problems = "; ".join(f"{s.name}: {s.error}" for s in jira_servers())
+            raise ApiError(400, problems or f"Jira не настроена: добавь TRUETRACK_JIRA_URL и TRUETRACK_JIRA_TOKEN в {config.home / '.env'}.")
+        if not keys and not any(s.release_jql for s in servers):
+            raise ApiError(400, "В задачах релиза нет ссылок на Jira, а JQL релиза не задан ни для одного сервера.")
         if not state.jira_lock.acquire(blocking=False):
             raise ApiError(409, "Jira уже обновляется.")
+        errors: list[str] = []
+        unauthorized = False
         try:
-            def fetch(client):
-                linked = client.issues(keys) if keys else {}
-                found = client.search(template.replace("{release}", data["release"])) if template else None
-                return client.base, linked, found
-            base, linked, found = jira_call(fetch)
-            store.save_jira_issues(base, list(linked.values()) + (found or []))
-            if found is not None:
-                store.save_jira_release(base, data["release"], template.replace("{release}", data["release"]), [i["key"] for i in found])
-            journal.add("Приложение", f"{data['release']}: из Jira {sum(not i['missing'] for i in linked.values())} из {len(keys)} связанных"
-                        + (f", по JQL {len(found)}" if found is not None else ""))
+            plan, pending = route(servers, keys)
+            found: set[str] = set()
+            for server, own in plan:
+                client = jira_client(server)
+                try:
+                    # свои проекты + ещё не найденные ключи без явного сервера
+                    asked = own + [k for k in pending if k not in found]
+                    linked = client.issues(asked) if asked else {}
+                    hits = [i for k, i in linked.items() if not i["missing"]]
+                    found |= {i["key"] for i in hits}
+                    # «нет такого ключа» храним только для своих проектов или с последнего сервера
+                    last = server is plan[-1][0]
+                    store.save_jira_issues(server.base, hits + [i for k, i in linked.items() if i["missing"] and (k in own or last)])
+                    if server.release_jql:
+                        jql = server.release_jql.replace("{release}", data["release"])
+                        by_jql = client.search(jql)
+                        store.save_jira_issues(server.base, by_jql)
+                        store.save_jira_release(server.base, data["release"], jql, [i["key"] for i in by_jql])
+                except JiraUnauthorized as error:
+                    unauthorized = True
+                    errors.append(jira_error(server, error))
+                except JiraError as error:
+                    errors.append(jira_error(server, error))
+                finally:
+                    client.close()
+            if len(errors) == len(servers):
+                raise ApiError(401 if unauthorized and len(servers) == 1 else 502, "; ".join(errors))
+            journal.add("Приложение", f"{data['release']}: из Jira найдено {len(found & set(keys))} из {len(keys)} связанных"
+                        + (f" · ошибки: {len(errors)}" if errors else ""))
         finally:
             state.jira_lock.release()
-        return jira_view(data)
+        return jira_view(data, errors)
 
     def get_run(run_id: int) -> dict:
         # Флаг читаем раньше базы: анализатор пишет итог до снятия флага, поэтому неактивный запуск

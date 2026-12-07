@@ -43,7 +43,7 @@ export function applyFilters(tasks: Task[], f: Filters): Task[] {
     && (!f.priority || (t.priority || NO_PRIORITY) === f.priority)
     && (!f.sev || (f.sev === NO_SEVERITY ? !t.analysis : t.analysis?.severity === f.sev))
     && (!f.fav || !!t.favorite)
-    && (!q || `${t.key} ${t.title} ${t.description}`.toLocaleLowerCase('ru').includes(q)));
+    && (!q || `${t.key} ${t.title} ${t.description} ${t.jiraKeys.join(' ')} ${t.jiraText ?? ''}`.toLocaleLowerCase('ru').includes(q)));
 }
 
 export function countBy<T>(items: T[], key: (item: T) => string): [string, number][] {
