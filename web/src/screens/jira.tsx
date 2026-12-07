@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChevronDown, ExternalIcon, RefreshIcon, SearchIcon } from '../icons';
 import { api, errorText, type JiraIssue, type JiraView, type StatusGroup, type Task } from '../lib/api';
+import { useJiraSearch } from '../lib/queries';
 import { href } from '../lib/router';
 import { formatDate, formatWhen } from '../lib/tasks';
 import { CopyCode, RichText } from '../parts';
@@ -17,6 +18,17 @@ export function jiraSearchText(issues: (JiraIssue | undefined)[]) {
     ...(i.labels ?? []), ...(i.components ?? []), ...(i.fixVersions ?? []),
     ...(i.links ?? []).flatMap((l) => [l.key, l.summary]), ...(i.comments ?? []).map((c) => c.body),
   ].join(' ')).join(' ');
+}
+
+/** Текст для поиска отдельно по каждому серверу Jira: {«Jira ИБ»: «…»}. */
+export function jiraTextsByServer(issues: (JiraIssue | undefined)[]) {
+  const out: Record<string, string> = {};
+  for (const issue of issues) {
+    if (!issue || issue.missing) continue;
+    const server = issue.server ?? 'Jira';
+    out[server] = `${out[server] ?? ''} ${jiraSearchText([issue])}`;
+  }
+  return out;
 }
 
 /** Обновление карточек Jira по снимку; ответ сразу кладём в кэш запроса. */
@@ -247,5 +259,76 @@ export function JiraReleaseView({ tasks, view, snapshotId, onOpen }: { tasks: Ta
         </>
       )}
     </>
+  );
+}
+
+/** Живой поиск в Jira под строкой поиска релиза: всё, что Jira нашла по запросу, и где это есть в СберТреке. */
+export function JiraSearchResults({ query, where, servers, tasks, release, onOpen }: {
+  query: string; where: string; servers: string[]; tasks: Task[]; release: string; onOpen: (t: Task) => void;
+}) {
+  const q = query.trim();
+  const server = where.startsWith('jira:') ? where.slice(5) : '';
+  const active = q.length >= 2 && (where === '' || where.startsWith('jira')) && servers.length > 0;
+  const search = useJiraSearch(q, server, active);
+  const [open, setOpen] = useState<string | null>(null);
+  const [all, setAll] = useState(false);
+  if (!active) return null;
+  const data = search.data;
+  const issues = data?.results.flatMap((r) => r.issues) ?? [];
+  const errors = data?.results.filter((r) => r.error).map((r) => r.error!) ?? [];
+  const byKey = new Map(tasks.map((t) => [t.key, t]));
+  const known = new Set(tasks.map((t) => t.key));
+  const shown = all ? issues : issues.slice(0, 5);
+  return (
+    <section className="mb-4 rounded-card bg-card px-4 py-3" aria-label="Найдено в Jira">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        <span className="font-medium">Найдено в Jira</span>
+        {search.isFetching ? <span className="text-muted" role="status">ищу{server ? ` в «${server}»` : servers.length > 1 ? ' на всех серверах' : ''}…</span>
+          : data && <span className="text-muted">{issues.length}{issues.length >= 30 ? '+' : ''} · {server || (servers.length > 1 ? 'все серверы' : servers[0])}</span>}
+        {data?.query && <code className="ml-auto hidden truncate font-mono text-xs text-muted sm:block">{data.query}</code>}
+      </div>
+      {search.isError && <div className="mt-2"><Notice>{errorText(search.error)}</Notice></div>}
+      {errors.length > 0 && <div className="mt-2"><Notice>{errors.join(' · ')}</Notice></div>}
+      {data && !issues.length && !search.isFetching && !errors.length && <p className="mt-1 text-sm text-muted">Jira ничего не нашла.</p>}
+      {shown.length > 0 && (
+        <ul className="mt-2 divide-y divide-line">
+          {shown.map((issue) => {
+            const id = `${issue.server}|${issue.key}`;
+            const links = data!.links[issue.key] ?? [];
+            const here = links.filter((l) => l.release === release);
+            const elsewhere = links.filter((l) => l.release !== release);
+            return (
+              <li key={id} className="py-2.5">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <CopyCode value={issue.key} className="!text-text" />
+                  <StatusPill group={jiraGroup(issue)} status={issue.status ?? ''} />
+                  {servers.length > 1 && <span className="rounded-md bg-line px-1.5 text-xs text-fill">{issue.server}</span>}
+                  <a href={issue.url} target="_blank" rel="noopener noreferrer" aria-label={`Открыть ${issue.key} в Jira`} className="ml-auto text-muted hover:text-accent"><ExternalIcon /></a>
+                </div>
+                <button type="button" onClick={() => setOpen(open === id ? null : id)} aria-expanded={open === id}
+                  className="mt-1 flex w-full items-start gap-1.5 text-left font-medium hover:text-accent">
+                  <span className="min-w-0 flex-1">{issue.summary || 'Без названия'}</span>
+                  <ChevronDown className={cx('mt-0.5 shrink-0 text-muted transition-transform', open !== id && '-rotate-90')} />
+                </button>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[13px]">
+                  {here.map((l) => byKey.get(l.key) && (
+                    <button key={l.key} type="button" onClick={() => onOpen(byKey.get(l.key)!)} className="rounded-lg bg-accent/10 px-2 py-0.5 font-mono text-accent hover:bg-accent/20">{l.key}</button>
+                  ))}
+                  {elsewhere.map((l) => (
+                    <a key={`${l.release}-${l.key}`} href={href(`/r/${encodeURIComponent(l.release)}`, { task: l.key })} title={l.title}
+                      className="rounded-lg bg-line px-2 py-0.5 font-mono text-fill hover:text-text">{l.release} · {l.key}</a>
+                  ))}
+                  {!links.length && <span className="text-s-review">Не связана с задачами СберТрека</span>}
+                </div>
+                {open === id && <div className="mt-2"><JiraCard issue={issue} known={known} onKey={(k) => byKey.get(k) && onOpen(byKey.get(k)!)} /></div>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {issues.length > 5 && (
+        <button type="button" className="mt-1 text-[13px] text-accent" onClick={() => setAll(!all)}>{all ? 'Свернуть' : `Показать все ${issues.length}`}</button>
+      )}
+    </section>
   );
 }

@@ -22,16 +22,31 @@ export const NO_PRIORITY = 'Без приоритета';
 export const NO_STATUS = 'Без статуса';
 export const assigneeOf = (t: Task) => t.assignee || NO_ASSIGNEE;
 
-export interface Filters { q: string; type: string; group: string; assignee: string; priority: string; status: string; sev: string; fav: string }
-export const FILTER_KEYS = ['q', 'type', 'group', 'assignee', 'priority', 'status', 'sev', 'fav'] as const;
+export interface Filters { q: string; where: string; type: string; group: string; assignee: string; priority: string; status: string; sev: string; fav: string }
+export const FILTER_KEYS = ['q', 'where', 'type', 'group', 'assignee', 'priority', 'status', 'sev', 'fav'] as const;
 export const NO_SEVERITY = 'none';
 
 export function readFilters(params: URLSearchParams): Filters {
   const get = (k: string) => params.get(k) ?? '';
-  return { q: get('q'), type: get('type'), group: get('group'), assignee: get('assignee'), priority: get('priority'), status: get('status'), sev: get('sev'), fav: get('fav') };
+  return { q: get('q'), where: get('where'), type: get('type'), group: get('group'), assignee: get('assignee'), priority: get('priority'), status: get('status'), sev: get('sev'), fav: get('fav') };
 }
 
-export const hasFilters = (f: Filters) => Object.values(f).some(Boolean);
+/** «Где искать» сам по себе ничего не отбирает — фильтром считается только вместе с запросом. */
+export const hasFilters = (f: Filters) => Object.entries(f).some(([k, v]) => v && (k !== 'where' || f.q));
+
+/** Где искать: '' — везде, 'st' — только СберТрек, 'jira' — все Jira, 'jira:<сервер>' — одна Jira. */
+export const WHERE_ST = 'st';
+export const WHERE_JIRA = 'jira';
+
+function searchText(t: Task, where: string) {
+  const own = `${t.key} ${t.title} ${t.description}`;
+  const jira = Object.entries(t.jiraTexts ?? {});
+  const allJira = `${t.jiraKeys.join(' ')} ${jira.map(([, text]) => text).join(' ')}`;
+  if (where === WHERE_ST) return own;
+  if (where === WHERE_JIRA) return allJira;
+  if (where.startsWith(`${WHERE_JIRA}:`)) return jira.find(([server]) => server === where.slice(WHERE_JIRA.length + 1))?.[1] ?? '';
+  return `${own} ${allJira}`;
+}
 
 export function applyFilters(tasks: Task[], f: Filters): Task[] {
   const q = f.q.trim().toLocaleLowerCase('ru');
@@ -43,7 +58,7 @@ export function applyFilters(tasks: Task[], f: Filters): Task[] {
     && (!f.priority || (t.priority || NO_PRIORITY) === f.priority)
     && (!f.sev || (f.sev === NO_SEVERITY ? !t.analysis : t.analysis?.severity === f.sev))
     && (!f.fav || !!t.favorite)
-    && (!q || `${t.key} ${t.title} ${t.description} ${t.jiraKeys.join(' ')} ${t.jiraText ?? ''}`.toLocaleLowerCase('ru').includes(q)));
+    && (!q || searchText(t, f.where).toLocaleLowerCase('ru').includes(q)));
 }
 
 export function countBy<T>(items: T[], key: (item: T) => string): [string, number][] {

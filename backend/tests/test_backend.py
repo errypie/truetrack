@@ -574,3 +574,50 @@ def test_jira_errors(tmp_path):
     assert client.post("/api/jira/check", headers=H).json()[0]["ok"] is False
     ok = make(tmp_path, jira_transport=jira_transport([]))
     assert ok.post("/api/jira/check", headers=H).json()[0]["user"] == "Пётр"
+
+
+def test_jira_parse_query():
+    from truetrack.jira import parse_query
+    assert parse_query("jra-1, SEC-22") == (["JRA-1", "SEC-22"], "")
+    assert parse_query('ПДн "в логах" (шлюз)') == ([], 'text ~ "ПДн в логах шлюз" ORDER BY updated DESC')
+    with pytest.raises(ValueError):
+        parse_query(" * ")
+
+
+def test_jira_live_search_all_servers_and_links(tmp_path):
+    seen = []
+    client = make(tmp_path)
+    snap = demo42(client)["snapshots"][0]["id"]
+    keys = client.get(f"/api/snapshots/{snap}/jira").json()["keys"]
+
+    def handler(request: httpx.Request):
+        seen.append(request)
+        jql = request.url.params["jql"]
+        if request.url.host == "sec.example":
+            return httpx.Response(500, json={"errorMessages": ["down"]})
+        found = [jira_issue(keys[0], "Маскирование ПДн"), jira_issue("JRA-9001", "Только в Jira")] if jql.startswith("text") \
+            else [jira_issue(k) for k in jql[jql.index("(") + 1:-1].split(",")]
+        return httpx.Response(200, json={"total": len(found), "issues": found})
+
+    write_env(tmp_path, "TRUETRACK_JIRA_URL=https://jira.example\nTRUETRACK_JIRA_TOKEN=pat-main-111\n"
+                        "TRUETRACK_JIRA_2_NAME=Jira ИБ\nTRUETRACK_JIRA_2_URL=https://sec.example\nTRUETRACK_JIRA_2_TOKEN=pat-sec-222\n")
+    client = make(tmp_path, jira_transport=httpx.MockTransport(handler))
+    data = client.get("/api/jira/search", params={"q": "ПДн"}).json()
+    main, sec = data["results"]
+    assert [i["key"] for i in main["issues"]] == [keys[0], "JRA-9001"] and main["issues"][0]["server"] == "Jira"
+    assert sec["server"] == "Jira ИБ" and "HTTP 500" in sec["error"]
+    assert data["links"][keys[0]][0]["release"] == "DEMO-42" and "JRA-9001" not in data["links"]
+    assert seen[0].url.params["jql"] == 'text ~ "ПДн" ORDER BY updated DESC'
+    # один сервер по названию, поиск по ключу; найденное попадает в кэш релиза
+    seen.clear()
+    data = client.get("/api/jira/search", params={"q": keys[1], "server": "Jira"}).json()
+    assert len(data["results"]) == 1 and data["results"][0]["issues"][0]["key"] == keys[1]
+    assert {r.url.host for r in seen} == {"jira.example"}
+    assert client.get(f"/api/snapshots/{snap}/jira").json()["issues"][keys[1]]["summary"] == "Заголовок"
+    assert client.get("/api/jira/search", params={"q": "x"}).status_code == 400
+
+
+def test_jira_live_search_demo(tmp_path):
+    data = make(tmp_path).get("/api/jira/search", params={"q": "аудит"}).json()
+    issues = data["results"][0]["issues"]
+    assert issues and all("аудит" in (i["summary"] + i["description"]).lower() for i in issues)

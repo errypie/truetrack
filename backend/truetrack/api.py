@@ -14,7 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .analysis import DEFAULT_BASE, SERVICE_RETRY_DELAYS, Analyzer, normalize_base
 from .compare import compare
 from .demo import DEMO_RELEASE, DEMO_RELEASES, DemoJira, DemoTracker
-from .jira import JiraClient, JiraError, JiraServer, JiraUnauthorized, load_servers
+from .jira import SEARCH_RESULTS, JiraClient, JiraError, JiraServer, JiraUnauthorized, load_servers, parse_query
 from .journal import Journal
 from .parsing import KEY, ParseError, load_release
 from .sbertrack import SberTrackClient, TrackerError, Unauthorized, check_ca_file
@@ -391,6 +391,34 @@ def create_app(config: Config) -> FastAPI:
         if not result:
             raise ApiError(400, f"Jira не настроена: добавь TRUETRACK_JIRA_URL и TRUETRACK_JIRA_TOKEN в {config.home / '.env'}.")
         return result
+
+    @app.get("/api/jira/search")
+    def search_jira(q: str, server: str = ""):
+        """Живой поиск в Jira: по тексту (text ~) или по ключам, на всех серверах или на одном (по названию)."""
+        try:
+            keys, jql = parse_query(q[:300])
+        except ValueError as error:
+            raise ApiError(400, str(error)) from None
+        servers = [s for s in jira_servers() if not s.error and (not server or s.name == server)]
+        if not servers:
+            raise ApiError(400, "Нет доступных серверов Jira — проверь конфиг в настройках.")
+        results = []
+        for s in servers:
+            item = {"server": s.name, "issues": [], "error": None}
+            client = jira_client(s)
+            try:
+                found = ([i for i in client.issues(keys).values() if not i["missing"]] if keys
+                         else client.search(jql, SEARCH_RESULTS))
+                store.save_jira_issues(s.base, found)
+                item["issues"] = [{**i, "server": s.name} for i in found]
+            except JiraError as error:
+                item["error"] = jira_error(s, error)
+            finally:
+                client.close()
+            results.append(item)
+        keys_found = {i["key"] for r in results for i in r["issues"]}
+        links = {k: v for k, v in store.jira_links(*state.scope()).items() if k in keys_found}
+        return {"query": jql or " ".join(keys), "results": results, "links": links}
 
     @app.get("/api/snapshots/{snapshot_id}/jira")
     def snapshot_jira(snapshot_id: int):

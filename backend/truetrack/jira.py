@@ -192,6 +192,22 @@ def normalize_issue(raw: dict, base: str) -> dict:
     }
 
 
+_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-\d+$")
+_LUCENE = re.compile(r'[+\-&|!(){}\[\]^~*?\\:"/]')
+SEARCH_RESULTS = 30
+
+
+def parse_query(query: str) -> tuple[list[str], str]:
+    """Поисковая строка → (ключи, JQL). Если строка — только ключи задач, ищем по ключам; иначе по тексту."""
+    words = query.replace(",", " ").split()
+    if words and all(_KEY.match(w) for w in words):
+        return list(dict.fromkeys(w.upper() for w in words)), ""
+    text = " ".join(_LUCENE.sub(" ", query).split())
+    if len(text) < 2:
+        raise ValueError("Введи хотя бы два символа для поиска в Jira.")
+    return [], f'text ~ "{text}" ORDER BY updated DESC'
+
+
 def missing_issue(key: str, base: str) -> dict:
     return {"key": key, "missing": True, "url": f"{base}/browse/{key}"}
 

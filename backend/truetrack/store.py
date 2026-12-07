@@ -272,6 +272,19 @@ class Store:
                 (origin, tenant, *keys)).fetchall()
         return {r["task_key"]: {**json.loads(r["result"]), "digest": r["digest"], "createdAt": r["created_at"]} for r in rows}
 
+    def jira_links(self, origin: str, tenant: str) -> dict[str, list[dict]]:
+        """Ключ Jira → задачи СберТрека, которые на него ссылаются, по последнему снимку каждого релиза."""
+        with self.db() as db:
+            rows = db.execute("SELECT s.id, s.release, s.tasks FROM snapshots s JOIN (SELECT release, MAX(id) AS id FROM snapshots "
+                              "WHERE origin=? AND tenant=? GROUP BY release) last ON s.id = last.id", (origin, tenant)).fetchall()
+        links: dict[str, list[dict]] = {}
+        for row in rows:
+            for task in json.loads(row["tasks"]):
+                for key in task.get("jiraKeys") or []:
+                    links.setdefault(key, []).append({"release": row["release"], "snapshotId": row["id"],
+                                                      "key": task["key"], "title": task.get("title") or ""})
+        return links
+
     # Кэш Jira: карточки по адресу Jira и ключу, выборка JQL по релизу
     def save_jira_issues(self, base: str, issues: list[dict]) -> None:
         stamp = now()

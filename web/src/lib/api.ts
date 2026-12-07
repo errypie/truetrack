@@ -22,8 +22,8 @@ export interface Task {
   favorite?: boolean;
   analysis?: Analysis;
   summary?: StorySummary;
-  /** Текст связанных карточек Jira — для поиска. */
-  jiraText?: string;
+  /** Текст связанных карточек Jira по серверам — для поиска. */
+  jiraTexts?: Record<string, string>;
 }
 
 export interface Status {
@@ -45,6 +45,12 @@ export interface JiraIssue {
   fixVersions?: string[]; labels?: string[]; components?: string[]; description?: string;
   links?: { key: string; label: string; summary: string; status: string; type: string }[];
   comments?: { author: string; created: string; body: string }[]; commentCount?: number;
+}
+export interface JiraLink { release: string; snapshotId: number; key: string; title: string }
+export interface JiraSearch {
+  query: string;
+  results: { server: string; issues: JiraIssue[]; error: string | null }[];
+  links: Record<string, JiraLink[]>;
 }
 export interface JiraView {
   enabled: boolean; demo: boolean; servers: JiraServer[]; errors: string[]; keys: string[];
@@ -143,6 +149,8 @@ export const api = {
   stopSummaries: () => request<unknown>('POST', '/api/summaries/stop'),
   resumeRun: (id: number) => request<RunReport>('POST', `/api/runs/${id}/resume`),
   stopRun: (id: number) => request<unknown>('POST', `/api/runs/${id}/stop`),
+  searchJira: (q: string, server: string) =>
+    request<JiraSearch>('GET', `/api/jira/search?${new URLSearchParams({ q, server })}`),
   checkJira: () => request<JiraCheck[]>('POST', '/api/jira/check'),
   jira: (snapshotId: number) => request<JiraView>('GET', `/api/snapshots/${snapshotId}/jira`),
   refreshJira: (snapshotId: number) => request<JiraView>('POST', `/api/snapshots/${snapshotId}/jira`),

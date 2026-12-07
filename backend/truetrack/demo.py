@@ -258,9 +258,14 @@ class DemoJira:
         titles = self._titles()
         return {k: normalize_issue(_jira_raw(k, titles[k]), self.base) if k in titles else missing_issue(k, self.base) for k in keys}
 
-    def search(self, jql: str) -> list[dict]:
+    def search(self, jql: str, limit: int = 500) -> list[dict]:
         from .jira import normalize_issue
         self.journal.add("Демо", f"Jira JQL: {jql} (имитация)")
+        titles = self._titles()
+        if text := re.match(r'^text ~ "([^"]*)"', jql):
+            words = text.group(1).lower().split()
+            hits = [normalize_issue(_jira_raw(k, titles[k]), self.base) for k in sorted(titles)]
+            return [i for i in hits if all(w in f"{i['summary']} {i['description']} {' '.join(i['labels'])}".lower() for w in words)][:limit]
         release = (re.findall(r"[A-Z][A-Z0-9_]*-\d+", jql) or [DEMO_RELEASE])[0]
         titles = self._titles()
         keys = [k for k in sorted(titles) if k.startswith("JRA-2") and random.Random(release + k).random() < 0.7]

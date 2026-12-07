@@ -4,7 +4,7 @@ import { BoardIcon, ChartIcon, DiffIcon, LayersIcon, ListIcon, RefreshIcon, Spar
 import { api, errorText, type Insights, type Snapshot, type Task } from '../lib/api';
 import { useFavorites, useInsights, useJira, useReleases, useSnapshot, useSystems } from '../lib/queries';
 import { href, useParams } from '../lib/router';
-import { applyFilters, formatWhen, readFilters, sortByGroup, tasksWord } from '../lib/tasks';
+import { applyFilters, formatWhen, hasFilters, readFilters, sortByGroup, tasksWord } from '../lib/tasks';
 import { systemOf } from '../lib/text';
 import { CopyCode } from '../parts';
 import { Button, Empty, ErrorCard, Notice, PageHeader, Progress, Segmented, Skeleton } from '../ui';
@@ -13,7 +13,7 @@ import { BoardView } from './board';
 import { CompareView } from './compare';
 import { Dashboard } from './dashboard';
 import { FilterBar } from './filters';
-import { JiraBar, JiraReleaseView, jiraSearchText } from './jira';
+import { JiraBar, JiraReleaseView, JiraSearchResults, jiraTextsByServer } from './jira';
 import { ListView } from './list';
 import { TaskPanel } from './task-panel';
 
@@ -90,7 +90,7 @@ function useRichTasks(snapshot: Snapshot): [Task[], Insights | undefined] {
     const fav = new Set(favorites);
     return snapshot.tasks.map((t) => ({
       ...t, favorite: fav.has(t.key), analysis: insights?.analysis[t.key], summary: insights?.summaries[t.key],
-      jiraText: jira ? jiraSearchText(t.jiraKeys.map((k) => jira.issues[k])) : undefined,
+      jiraTexts: jira ? jiraTextsByServer(t.jiraKeys.map((k) => jira.issues[k])) : undefined,
     }));
   }, [snapshot, favorites, insights, jira]);
   return [tasks, insights];
@@ -131,6 +131,7 @@ function ReleaseBody({ view, snapshot, snapshots }: { view: View; snapshot: Snap
   const visible = useMemo(() => applyFilters(tasks, filters).sort(sortByGroup),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [tasks, params.toString()]);
+  const jiraServers = jira?.enabled ? jira.servers.filter((s) => !s.error).map((s) => s.name) : null;
   const selectedKey = params.get('task');
   const selected = selectedKey ? tasks.find((t) => t.key === selectedKey) ?? null : null;
   const open = (task: Task) => set({ task: task.key });
@@ -147,13 +148,14 @@ function ReleaseBody({ view, snapshot, snapshots }: { view: View; snapshot: Snap
         <>
           <SummaryBar snapshot={snapshot} insights={insights} />
           <JiraBar snapshotId={snapshot.id} view={jira} />
-          <FilterBar tasks={tasks} filters={filters} shown={visible.length} />
+          <FilterBar tasks={tasks} filters={filters} shown={visible.length} jiraServers={jiraServers} />
+          {jiraServers && <JiraSearchResults query={filters.q} where={filters.where} servers={jiraServers} tasks={tasks} release={snapshot.release} onOpen={open} />}
           {view === 'list' ? <ListView tasks={visible} onOpen={open} selected={selectedKey} /> : <BoardView tasks={visible} onOpen={open} selected={selectedKey} />}
         </>
       )}
       {view === 'compare' && <CompareView snapshot={snapshot} snapshots={snapshots} onOpen={open} />}
       {view === 'jira' && <JiraReleaseView tasks={tasks} view={jira} snapshotId={snapshot.id} onOpen={open} />}
-      {view === 'analysis' && <AnalysisView snapshot={snapshot} visible={visible} filtered={Object.values(filters).some(Boolean)} />}
+      {view === 'analysis' && <AnalysisView snapshot={snapshot} visible={visible} filtered={hasFilters(filters)} />}
       {selected && <TaskPanel task={selected} list={view === 'list' || view === 'board' ? visible : tasks} all={tasks} snapshotId={snapshot.id} jira={jira}
         summarizing={insights?.job.active ? insights.job.current : null} onClose={() => set({ task: null })} onOpen={open} />}
     </>

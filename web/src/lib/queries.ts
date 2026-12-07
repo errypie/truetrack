@@ -21,6 +21,8 @@ export const useRun = (id: number) =>
 export const useFavorites = () => useQuery({ queryKey: ['favorites'], queryFn: api.favorites });
 export const useSystems = () => useQuery({ queryKey: ['systems'], queryFn: api.systems });
 export const useJira = (snapshotId: number) => useQuery({ queryKey: ['jira', snapshotId], queryFn: () => api.jira(snapshotId) });
+export const useJiraSearch = (q: string, server: string, enabled: boolean) =>
+  useQuery({ queryKey: ['jira-search', q, server], queryFn: () => api.searchJira(q, server), enabled, staleTime: 60_000, placeholderData: (prev) => prev });
 export const useInsights = (snapshotId: number) =>
   useQuery({ queryKey: ['insights', snapshotId], queryFn: () => api.insights(snapshotId), refetchInterval: (q) => (q.state.data?.job.active ? 2000 : false) });
 

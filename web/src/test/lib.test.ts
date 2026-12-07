@@ -32,14 +32,20 @@ describe('insight filters', () => {
 });
 
 describe('jira search', () => {
-  it('finds tasks by Jira key and Jira card text', () => {
-    const tasks = [
-      task({ key: 'A-1', jiraKeys: ['JRA-7'], jiraText: 'JRA-7 Маскирование ПДн в логах шлюза' }),
-      task({ key: 'A-2' }),
-    ];
-    const f = (q: string) => applyFilters(tasks, readFilters(new URLSearchParams({ q }))).map((t) => t.key);
+  const tasks = [
+    task({ key: 'A-1', title: 'Вход', jiraKeys: ['JRA-7'], jiraTexts: { Jira: 'JRA-7 Маскирование ПДн', 'Jira ИБ': 'SEC-3 Ревью доступа' } }),
+    task({ key: 'A-2', title: 'Маскирование в отчёте' }),
+  ];
+  const f = (q: string, where = '') => applyFilters(tasks, readFilters(new URLSearchParams({ q, where }))).map((t) => t.key);
+  it('searches everywhere by default', () => {
+    expect(f('маскирование')).toEqual(['A-1', 'A-2']);
     expect(f('jra-7')).toEqual(['A-1']);
-    expect(f('пдн')).toEqual(['A-1']);
-    expect(f('нет такого')).toEqual([]);
+  });
+  it('limits search to SberTrack, all Jira or one Jira server', () => {
+    expect(f('маскирование', 'st')).toEqual(['A-2']);
+    expect(f('маскирование', 'jira')).toEqual(['A-1']);
+    expect(f('ревью', 'jira:Jira ИБ')).toEqual(['A-1']);
+    expect(f('ревью', 'jira:Jira')).toEqual([]);
+    expect(f('вход', 'jira')).toEqual([]);
   });
 });
