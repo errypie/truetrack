@@ -49,12 +49,20 @@ function Connection() {
   const status = useStatus().data;
   if (!status) return null;
   const live = status.mode === 'live';
-  const ok = !live || status.tracker.hasCookie;
+  const autoReady = live && !status.tracker.hasCookie && status.auth.ready && status.auth.auto;
+  const ok = !live || status.tracker.hasCookie || autoReady;
+  const label = !live
+    ? 'Деморежим'
+    : status.tracker.hasCookie
+      ? 'СберТрек подключён'
+      : autoReady
+        ? 'Автологин TPM'
+        : 'Нужен Cookie';
   return (
     <a href="#/settings" className="block rounded-[14px] bg-card px-3.5 py-3 text-sm hover:bg-raised">
       <span className="flex items-center gap-2 font-medium">
         <span className={cx('size-2 rounded-full', ok ? 'bg-accent' : 'bg-late')} aria-hidden="true" />
-        {live ? (ok ? 'СберТрек подключён' : 'Нужен Cookie') : 'Деморежим'}
+        {label}
       </span>
       <span className="mt-0.5 block truncate text-xs text-muted">{live ? status.tracker.origin.replace('https://', '') : 'Вымышленные данные'}</span>
     </a>

@@ -674,3 +674,231 @@ def test_load_release_from_two_jira_servers(tmp_path):
     # только второй сервер — там релиза нет
     r = client.post("/api/releases/load", json={"release": "REL-7", "source": "jira:Jira ИБ", "refresh": True}, headers=H)
     assert r.status_code == 404 and "«Jira ИБ»" in r.json()["error"]["message"]
+
+
+# --- mTLS + TPM (Keycloak / СберТрек / helper) --------------------------------
+
+from truetrack.auth_mtls import (AuthError, LocalMtlsTunnel, apply_set_cookies, authenticate,  # noqa: E402
+                                 load_auth_config, main as auth_cli_main, render_pkcs11_cnf, sanitize_url)
+
+
+def _setup_mtls_env(tmp_path, extra=""):
+    cert = tmp_path / "client.pem"
+    cert.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    cnf = tmp_path / "pkcs11.cnf"
+    cnf.write_text(render_pkcs11_cnf("/usr/lib64/ossl-modules/pkcs11.so", "/usr/lib64/pkcs11/tpm.so"), encoding="utf-8")
+    write_env(tmp_path, f"""
+TRUETRACK_AUTH_KEYCLOAK_HOST=sso.example
+TRUETRACK_AUTH_REALM=corp
+TRUETRACK_AUTH_CLIENT_ID=sbertrack
+TRUETRACK_AUTH_REDIRECT_URI=https://tracker.example/swtr/redirect_uri
+TRUETRACK_AUTH_SCOPES=openid profile
+TRUETRACK_AUTH_CERT={cert}
+TRUETRACK_AUTH_KEY_URI=pkcs11:model=TPM2;token=work;object=mtls;type=private
+TRUETRACK_AUTH_PKCS11_CNF={cnf}
+{extra}
+""")
+    return cert, cnf
+
+
+def test_pkcs11_cnf_and_set_cookie_parsing():
+    cnf = render_pkcs11_cnf("/usr/lib64/ossl-modules/pkcs11.so", "/usr/lib64/libtpm2_pkcs11.so")
+    assert "openssl_conf = openssl_init" in cnf
+    assert "module = /usr/lib64/ossl-modules/pkcs11.so" in cnf
+    assert "pkcs11-module-path = /usr/lib64/libtpm2_pkcs11.so" in cnf
+    jar = {}
+    apply_set_cookies(jar, [
+        "KEYCLOAK_SESSION=corp/abc==; Path=/auth/realms/corp/; Max-Age=46800; Secure; HttpOnly",
+        "TEMP=old; Path=/",
+    ])
+    assert jar == {"KEYCLOAK_SESSION": "corp/abc==", "TEMP": "old"}
+    apply_set_cookies(jar, ["TEMP=; Path=/; Max-Age=0"])
+    assert jar == {"KEYCLOAK_SESSION": "corp/abc=="}
+    assert sanitize_url("https://tracker.example/swtr/redirect_uri?code=SECRET&state=1") == "https://tracker.example/swtr/redirect_uri"
+
+
+def test_local_mtls_tunnel_chunked_streaming(tmp_path):
+    import socket, sys
+    from threading import Thread
+    stub = tmp_path / "fake_s_client.py"
+    stub.write_text("""import os, sys
+sys.stderr.write("dlopen: /usr/lib64/libtpm2_pkcs11.so\\n")
+sys.stderr.flush()
+req = b""
+while b"\\r\\n\\r\\n" not in req:
+    chunk = sys.stdin.buffer.read1(1024)
+    if not chunk:
+        break
+    req += chunk
+assert b"Host: sso.example" in req, req
+assert os.environ.get("OPENSSL_CONF", "").endswith("pkcs11.cnf")
+resp = (
+    b"HTTP/1.1 302 Found\\r\\n"
+    b"Location: https://tracker.example/swtr/redirect_uri?code=ONE_TIME_CODE\\r\\n"
+    b"Set-Cookie: AUTH_SESSION_ID=a1; Path=/auth/realms/corp/; Secure; HttpOnly\\r\\n"
+    b"Set-Cookie: KC_AUTH_SESSION_HASH=h1; Max-Age=60; Secure; HttpOnly\\r\\n"
+    b"Set-Cookie: KC_RESTART=r1; Secure; HttpOnly\\r\\n"
+    b"Set-Cookie: KEYCLOAK_IDENTITY=id1; Secure; HttpOnly\\r\\n"
+    b"Set-Cookie: KEYCLOAK_SESSION=sess1; Max-Age=46800; Secure; HttpOnly\\r\\n"
+    b"Content-Length: 0\\r\\n"
+    b"Connection: close\\r\\n\\r\\n"
+)
+sys.stdout.buffer.write(resp)
+sys.stdout.buffer.flush()
+""", encoding="utf-8")
+    cnf = tmp_path / "pkcs11.cnf"
+    cnf.write_text("openssl_conf = openssl_init\n", encoding="utf-8")
+
+    # Проверяем, что реальная команда s_client передаёт и -cert, и -key (PKCS#11 URI).
+    real_tunnel = LocalMtlsTunnel(
+        "sso.example", 443, cert_path=str(tmp_path / "c.pem"), key_uri="pkcs11:model=TPM2;type=private",
+        openssl_conf=str(cnf), ca_file=str(tmp_path / "ca.pem"),
+    )
+    cmd = real_tunnel._build_command()
+    assert cmd[:3] == ["openssl", "s_client", "-quiet"]
+    assert "-cert" in cmd and "-key" in cmd and "pkcs11:model=TPM2;type=private" in cmd and "-CAfile" in cmd
+
+    # Тестируем побайтовую перекачку _handle (recv / read1) без дедлока на коротком HTTP-запросе.
+    tunnel = LocalMtlsTunnel(
+        "sso.example", 443, cert_path=str(tmp_path / "c.pem"), key_uri="pkcs11:type=private",
+        openssl_conf=str(cnf), timeout=10.0, command_builder=lambda: [sys.executable, str(stub)],
+    )
+    client_sock, server_sock = socket.socketpair()
+    worker = Thread(target=tunnel._handle, args=(server_sock,), daemon=True)
+    worker.start()
+    try:
+        client_sock.sendall(b"GET /auth/realms/corp/protocol/openid-connect/auth?a=1 HTTP/1.1\r\nHost: sso.example\r\nConnection: close\r\n\r\n")
+        raw = b""
+        while chunk := client_sock.recv(4096):
+            raw += chunk
+    finally:
+        client_sock.close()
+        worker.join(timeout=5.0)
+    text = raw.decode("iso-8859-1")
+    assert text.startswith("HTTP/1.1 302 Found")
+    set_cookies = [line.split(":", 1)[1].strip() for line in text.split("\r\n") if line.lower().startswith("set-cookie:")]
+    jar = {}
+    apply_set_cookies(jar, set_cookies)
+    assert set(jar) == {"AUTH_SESSION_ID", "KC_AUTH_SESSION_HASH", "KC_RESTART", "KEYCLOAK_IDENTITY", "KEYCLOAK_SESSION"}
+    assert tunnel.last_stderr() == ""  # шум libtpm2_pkcs11.so отфильтрован
+
+
+def test_mtls_keycloak_only_and_waf_error(tmp_path):
+    from truetrack.journal import Journal
+    _setup_mtls_env(tmp_path, "TRUETRACK_AUTH_MODE=keycloak")
+    cfg = load_auth_config(tmp_path)
+    assert cfg.ready and cfg.mode == "keycloak"
+
+    visited = []
+    def requester(url, headers, use_mtls):
+        visited.append((url, dict(headers), use_mtls))
+        assert use_mtls is True
+        if len(visited) == 1:
+            return httpx.Response(302, headers=[
+                ("Location", "/auth/realms/corp/login-actions/authenticate?tab=1"),
+                ("Set-Cookie", "AUTH_SESSION_ID=KC_SECRET_1; Path=/auth/realms/corp/; Secure; HttpOnly"),
+            ])
+        assert "AUTH_SESSION_ID=KC_SECRET_1" in headers.get("Cookie", "")
+        return httpx.Response(302, headers=[
+            ("Location", "https://tracker.example/swtr/redirect_uri?state=s1&code=TOP_SECRET_CODE"),
+            ("Set-Cookie", "KC_AUTH_SESSION_HASH=KC_SECRET_2; Max-Age=60"),
+            ("Set-Cookie", "KC_RESTART=KC_SECRET_3"),
+            ("Set-Cookie", "KEYCLOAK_IDENTITY=KC_SECRET_4"),
+            ("Set-Cookie", "KEYCLOAK_SESSION=KC_SECRET_5; Max-Age=46800"),
+        ])
+
+    journal = Journal()
+    result = authenticate(cfg, journal=journal, requester=requester)
+    # На домен приложения не уходили
+    assert len(visited) == 2 and all("sso.example" in u for u, _, _ in visited)
+    assert set(result.cookies) == {"AUTH_SESSION_ID", "KC_AUTH_SESSION_HASH", "KC_RESTART", "KEYCLOAK_IDENTITY", "KEYCLOAK_SESSION"}
+    logged = json.dumps(journal.since(0), ensure_ascii=False)
+    assert "TOP_SECRET_CODE" not in logged and "KC_SECRET_5" not in logged
+
+    # WAF без клиентского сертификата редиректит на error.html
+    def waf_reject(url, headers, use_mtls):
+        return httpx.Response(302, headers={"Location": "https://sso.example/error/error.html"})
+    with pytest.raises(AuthError, match="WAF"):
+        authenticate(cfg, requester=waf_reject)
+
+
+def test_mtls_full_app_oidc_flow_and_auto_refresh(tmp_path):
+    _setup_mtls_env(tmp_path, "TRUETRACK_AUTH_APP_START_URL=https://tracker.example/swtr/\n")
+    auth_calls = []
+
+    def auth_requester(url, headers, use_mtls):
+        auth_calls.append((url, dict(headers), use_mtls))
+        if url == "https://tracker.example/swtr/":
+            assert use_mtls is False
+            return httpx.Response(302, headers=[
+                ("Location", "https://sso.example/auth/realms/corp/protocol/openid-connect/auth?state=APP_STATE"),
+                ("Set-Cookie", "OIDC_STATE=APP_STATE; HttpOnly"),
+            ])
+        if "sso.example" in url:
+            assert use_mtls is True
+            assert "OIDC_STATE" not in headers.get("Cookie", "")  # куки приложения не утекают в Keycloak
+            n = sum(1 for u, _, _ in auth_calls if "sso.example" in u)
+            return httpx.Response(302, headers=[
+                ("Location", f"https://tracker.example/swtr/redirect_uri?state=APP_STATE&code=CODE_{n}"),
+                ("Set-Cookie", f"KEYCLOAK_SESSION=kc-sess-{n}; Max-Age=46800"),
+            ])
+        assert use_mtls is False
+        assert "OIDC_STATE=APP_STATE" in headers.get("Cookie", "")
+        assert "KEYCLOAK_SESSION" not in headers.get("Cookie", "")  # куки Keycloak не утекают в приложение
+        code = url.rsplit("code=", 1)[1]
+        return httpx.Response(200, headers=[("Set-Cookie", f"SESSION=sber-{code}; HttpOnly")])
+
+    tracker_hits = []
+    def tracker_handler(request: httpx.Request):
+        tracker_hits.append(request.headers.get("cookie"))
+        # На второй загрузке имитируем истечение сессии (302 на SSO) — TrueTrack должен сам перелогиниться.
+        if request.headers.get("cookie") == "OIDC_STATE=APP_STATE; SESSION=sber-CODE_1" and len(tracker_hits) == 3:
+            return httpx.Response(302, headers={"Location": "https://sso.example/auth/realms/corp/protocol/openid-connect/auth"})
+        body = json.loads(request.content)
+        if request.url.path == LINK_FIND:
+            items = [{"source": "REL-1", "destination": "A-1"}] if body["page"]["page"]["page"] == 1 else []
+            return httpx.Response(200, json={"items": items})
+        return httpx.Response(200, json={"items": [{"unit": {"code": "A-1", "summary": "Задача", "status": "Готово"}}]})
+
+    client = make(tmp_path, origin="https://tracker.example",
+                  tracker_transport=httpx.MockTransport(tracker_handler),
+                  auth_requester=auth_requester)
+    st = client.get("/api/status").json()
+    assert st["auth"]["ready"] is True and st["auth"]["mode"] == "app" and st["tracker"]["hasCookie"] is False
+
+    # Первая загрузка без Cookie — автологин через TPM/mTLS!
+    r1 = client.post("/api/releases/load", json={"release": "REL-1"}, headers=H)
+    assert r1.status_code == 200 and r1.json()["cached"] is False
+    st = client.get("/api/status").json()
+    assert st["tracker"]["hasCookie"] is True and st["tracker"]["cookieSource"] == "mtls"
+    assert "SESSION" in st["tracker"]["cookieNames"]
+
+    # Обновление при протухшей сессии (302) — автоматический перевход и повтор запроса!
+    r2 = client.post("/api/releases/load", json={"release": "REL-1", "refresh": True}, headers=H)
+    assert r2.status_code == 200
+    assert tracker_hits[-1] == "OIDC_STATE=APP_STATE; SESSION=sber-CODE_2"
+    journal = json.dumps(client.get("/api/journal").json(), ensure_ascii=False)
+    assert "sber-CODE_1" not in journal and "sber-CODE_2" not in journal and "kc-sess-1" not in journal
+
+
+def test_external_helper_mode_and_cli_json(tmp_path, capsys):
+    import sys
+    helper = tmp_path / "auth_cookies.py"
+    helper.write_text("""import json, sys
+print("dlopen: /usr/lib64/libtpm2_pkcs11.so")
+print(json.dumps({"KEYCLOAK_SESSION": "helper-secret-1", "SESSION": "app-secret-2"}))
+""", encoding="utf-8")
+    write_env(tmp_path, f"TRUETRACK_AUTH_HELPER={sys.executable} {helper} --mtls --json\n")
+    client = make(tmp_path, origin="https://tracker.example")
+    res = client.post("/api/tracker/auth", headers=H)
+    assert res.status_code == 200
+    st = res.json()
+    assert st["tracker"]["hasCookie"] is True and st["tracker"]["cookieSource"] == "helper"
+    assert sorted(st["tracker"]["cookieNames"]) == ["KEYCLOAK_SESSION", "SESSION"]
+    assert "helper-secret-1" not in json.dumps(st)
+    assert "helper-secret-1" not in json.dumps(client.get("/api/journal").json())
+
+    # CLI режим --json отдаёт JSON-объект одной строкой
+    assert auth_cli_main(["--home", str(tmp_path), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"KEYCLOAK_SESSION": "helper-secret-1", "SESSION": "app-secret-2"}

@@ -12,13 +12,14 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .analysis import DEFAULT_BASE, SERVICE_RETRY_DELAYS, Analyzer, normalize_base
+from .auth_mtls import AuthConfig, AuthError, Requester, authenticate, load_auth_config
 from .compare import compare
 from .demo import DEMO_RELEASE, DEMO_RELEASES, DemoJira, DemoTracker
 from .jira import (SEARCH_RESULTS, JiraClient, JiraError, JiraServer, JiraUnauthorized, issue_to_task, load_servers,
                    parse_query)
 from .journal import Journal
 from .parsing import KEY, ParseError, load_release
-from .sbertrack import SberTrackClient, TrackerError, Unauthorized, check_ca_file
+from .sbertrack import SberTrackClient, SessionExpired, TrackerError, Unauthorized, check_ca_file
 from .store import Store
 from .summaries import Summarizer, digest
 
@@ -41,6 +42,8 @@ class Config:
     tracker_transport: httpx.BaseTransport | None = None
     gigacode_transport: httpx.BaseTransport | None = None
     jira_transport: httpx.BaseTransport | None = None
+    auth_requester: Requester | None = None
+    auth_app_transport: httpx.BaseTransport | None = None
     gigacode_retry_delays: tuple[float, ...] = SERVICE_RETRY_DELAYS
 
 
@@ -56,6 +59,7 @@ class State:
     ca_error: str | None = None
     lock: Lock = field(default_factory=Lock)
     jira_lock: Lock = field(default_factory=Lock)
+    auth_lock: Lock = field(default_factory=Lock)
 
     @property
     def demo(self) -> bool:
@@ -73,6 +77,10 @@ class TrackerIn(BaseModel):
 
 class CookieIn(BaseModel):
     cookie: str = Field(max_length=20_000)
+
+
+class AuthIn(BaseModel):
+    keycloakOnly: bool | None = None
 
 
 class LoadIn(BaseModel):
@@ -183,12 +191,49 @@ def create_app(config: Config) -> FastAPI:
     async def api_error(_: Request, error: ApiError):
         return JSONResponse({"error": {"message": error.message}}, status_code=error.status)
 
+    def auth_config() -> AuthConfig:
+        return load_auth_config(config.home, fallback_ca=getattr(state.tracker, "ca_file", None))
+
+    def perform_auth(*, keycloak_only: bool | None = None) -> None:
+        if state.demo:
+            raise ApiError(400, "В деморежиме авторизация СберТрека не нужна.")
+        cfg = auth_config()
+        if not cfg.configured:
+            raise ApiError(400, f"mTLS-авторизация не настроена: добавь TRUETRACK_AUTH_* в {config.home / '.env'}.")
+        if cfg.error:
+            raise ApiError(400, cfg.error)
+        if not state.auth_lock.acquire(blocking=False):
+            raise ApiError(409, "Вход через TPM (mTLS) уже выполняется.")
+        try:
+            result = authenticate(
+                cfg,
+                keycloak_only=keycloak_only,
+                tracker_origin=state.tracker.origin,
+                journal=journal,
+                requester=config.auth_requester,
+                app_transport=config.auth_app_transport,
+            )
+            state.tracker.set_cookie(result.cookie_header, source=result.source, updated_at=result.updated_at)
+        except AuthError as error:
+            raise ApiError(502, str(error)) from None
+        finally:
+            state.auth_lock.release()
+
     def status() -> dict:
         tracker = state.tracker
         return {
             "mode": "demo" if state.demo else "live",
-            "tracker": {"origin": tracker.origin, "tenant": tracker.tenant, "hasCookie": bool(tracker.cookie),
-                        "caFile": getattr(tracker, "ca_file", None), "caError": state.ca_error},
+            "tracker": {
+                "origin": tracker.origin,
+                "tenant": tracker.tenant,
+                "hasCookie": bool(tracker.cookie),
+                "cookieSource": getattr(tracker, "cookie_source", None),
+                "cookieNames": getattr(tracker, "cookie_names", []),
+                "cookieUpdatedAt": getattr(tracker, "cookie_updated_at", None),
+                "caFile": getattr(tracker, "ca_file", None),
+                "caError": state.ca_error,
+            },
+            "auth": auth_config().info(config.home / ".env"),
             "demoRelease": DEMO_RELEASE if state.demo else None,
             "gigacode": {"base": store.get_setting("gigacode_base", DEFAULT_BASE), "hasToken": bool(state.gigacode_token)},
             "jira": jira_status(),
@@ -276,17 +321,22 @@ def create_app(config: Config) -> FastAPI:
         if state.demo:
             raise ApiError(400, "В деморежиме Cookie не нужен.")
         try:
-            state.tracker.set_cookie(body.cookie)
+            state.tracker.set_cookie(body.cookie, source="manual")
         except ValueError as error:
             raise ApiError(400, str(error)) from None
-        journal.add("Приложение", "Cookie обновлён")
+        journal.add("Приложение", "Cookie обновлён вручную")
         return status()
 
     @app.delete("/api/tracker/cookie")
     def delete_cookie():
         if not state.demo:
-            state.tracker.cookie = None
+            state.tracker.clear_cookie()
             journal.add("Приложение", "Cookie удалён из памяти")
+        return status()
+
+    @app.post("/api/tracker/auth")
+    def auth_tracker(body: AuthIn | None = None):
+        perform_auth(keycloak_only=body.keycloakOnly if body else None)
         return status()
 
     @app.get("/api/releases")
@@ -309,16 +359,30 @@ def create_app(config: Config) -> FastAPI:
             if state.demo:
                 count = len(next((r["snapshots"] for r in store.releases(origin, tenant) if r["release"] == release and r["source"] == "sbertrack"), []))
                 state.tracker.variant = min(count, 2)
+            cfg = None if state.demo else auth_config()
+            can_auto = bool(cfg and cfg.ready and cfg.auto)
+            if not state.demo and not state.tracker.cookie and can_auto:
+                journal.add("Приложение", f"{release}: Cookie отсутствует — вхожу через TPM (mTLS)")
+                perform_auth()
             journal.add("Приложение", f"{release}: загрузка из СберТрека")
-            try:
-                tasks, stats = load_release(state.tracker.post, release)
-            except Unauthorized as error:
-                state.tracker.cookie = None
-                journal.add("Приложение", str(error), failed=True)
-                raise ApiError(401, str(error)) from None
-            except (TrackerError, ParseError) as error:
-                journal.add("Приложение", str(error), failed=True)
-                raise ApiError(502, str(error)) from None
+            retried = False
+            while True:
+                try:
+                    tasks, stats = load_release(state.tracker.post, release)
+                    break
+                except (Unauthorized, SessionExpired) as error:
+                    if not state.demo:
+                        state.tracker.clear_cookie()
+                    if not retried and can_auto:
+                        retried = True
+                        journal.add("Приложение", f"{release}: сессия истекла — обновляю Cookie через TPM (mTLS)")
+                        perform_auth()
+                        continue
+                    journal.add("Приложение", str(error), failed=True)
+                    raise ApiError(401 if isinstance(error, Unauthorized) else 502, str(error)) from None
+                except (TrackerError, ParseError) as error:
+                    journal.add("Приложение", str(error), failed=True)
+                    raise ApiError(502, str(error)) from None
             snapshot_id = store.add_snapshot(origin, tenant, release, tasks, stats)
             journal.add("Приложение", f"{release}: снимок #{snapshot_id}, задач {len(tasks)}")
         return {"snapshotId": snapshot_id, "cached": False}

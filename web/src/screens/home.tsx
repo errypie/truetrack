@@ -29,6 +29,7 @@ function LoadForm({ demoRelease, disabled, jiraServers }: { demoRelease: string 
       void client.invalidateQueries({ queryKey: ['releases'] });
       navigate(`/r/${encodeURIComponent(key.trim().toUpperCase())}`, { s: result.snapshotId, ...(result.source === 'jira' ? { src: 'jira' } : {}) });
     },
+    onSettled: () => { void client.invalidateQueries({ queryKey: ['status'] }); },
   });
   const submit = (refresh: boolean) => release.trim() && load.mutate({ key: release, refresh });
   const blocked = disabled && !fromJira;
@@ -201,12 +202,13 @@ export function HomeScreen() {
   const releases = useReleases();
   const s = status.data;
   const needsCookie = s?.mode === 'live' && !s.tracker.hasCookie;
+  const canAutoAuth = Boolean(s?.auth.ready && s?.auth.auto);
   return (
     <>
       <PageHeader title="Релизы" sub={s?.mode === 'demo' ? 'Деморежим: вымышленные релизы нескольких систем' : s?.tracker.origin} />
       <div className="grid gap-3 xl:grid-cols-2">
         {s && needsCookie && <CookieCard status={s} />}
-        {s && <LoadForm demoRelease={s.demoRelease} disabled={needsCookie} jiraServers={s.jira.servers.filter((j) => !j.error).map((j) => j.name)} />}
+        {s && <LoadForm demoRelease={s.demoRelease} disabled={needsCookie && !canAutoAuth} jiraServers={s.jira.servers.filter((j) => !j.error).map((j) => j.name)} />}
       </div>
       <Loaded query={releases} heights={[180, 180]}>
         {(list) => list.length ? <Releases list={list} />

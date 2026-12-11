@@ -38,9 +38,12 @@ python3 -m venv .venv
 .venv/bin/python -m truetrack --origin https://tracker.example --tenant default [--ca-file ca.pem]
 ```
 
-Адрес, tenant и путь к PEM-файлу корпоративного CA можно задать в «Настройках» — они сохранятся в базе. `--ca-file` при запуске важнее сохранённого пути. Cookie вставляется в интерфейсе
-(DevTools → Network → успешный запрос к API → Request Headers → Cookie) и хранится только в памяти.
-HTTP 401 сбрасывает Cookie. Токен GigaCode тоже хранится только в памяти.
+Адрес, tenant и путь к PEM-файлу корпоративного CA можно задать в «Настройках» — они сохранятся в базе. `--ca-file` при запуске важнее сохранённого пути. Авторизация в СберТреке работает двумя способами:
+
+- **Автоматически через TPM (mTLS / OpenSSL 3 + `pkcs11-provider`)** или внешний helper-скрипт — настраивается в `~/.truetrack/.env` (раздел «TPM / mTLS авторизация» ниже), умеет перелогиниваться при истечении сессии (`401`, редирект `3xx` или HTML-страница логина).
+- **Вручную (фолбэк):** Cookie вставляется в интерфейсе (DevTools → Network → успешный запрос к API → Request Headers → Cookie) и хранится только в памяти. HTTP 401 сбрасывает Cookie.
+
+Токен GigaCode тоже хранится только в памяти.
 
 База: `~/.truetrack/truetrack.sqlite3` (папку меняет `--home` или `TRUETRACK_HOME`). Каждая загрузка
 релиза — новый снимок; снимки привязаны к адресу СберТрека и tenant.
@@ -103,9 +106,10 @@ cd web && npm run dev   # http://127.0.0.1:5173, /api проксируется �
 
 | Адрес | Что делает |
 | --- | --- |
-| `GET /api/status` | режим, подключение, есть ли Cookie, адрес GigaCode |
+| `GET /api/status` | режим, подключение, состояние Cookie и TPM/mTLS, адрес GigaCode |
 | `PUT /api/tracker` `{origin, tenant}` · `DELETE` | подключить СберТрек · вернуться в демо |
-| `PUT /api/tracker/cookie` `{cookie}` · `DELETE` | задать · удалить Cookie |
+| `PUT /api/tracker/cookie` `{cookie}` · `DELETE` | задать вручную · удалить Cookie |
+| `POST /api/tracker/auth` `{keycloakOnly?}` | получить Cookie через TPM (mTLS) или внешний helper |
 | `GET /api/releases` | релизы и их снимки |
 | `POST /api/releases/load` `{release, refresh, source?}` | открыть сохранённый или загрузить новый снимок; `source`: `sbertrack`, `jira`, `jira:<сервер>` |
 | `GET /api/snapshots/{id}` | задачи снимка |
@@ -122,6 +126,42 @@ cd web && npm run dev   # http://127.0.0.1:5173, /api проксируется �
 | `GET /api/favorites` · `PUT/DELETE /api/favorites/{key}` | избранное |
 | `GET /api/systems` · `PUT /api/systems/{code}` `{name}` | названия систем (АС/ФП) по коду релиза |
 | `GET /api/journal?after=` | журнал запросов |
+
+## TPM / mTLS авторизация (Keycloak / СберТрек)
+
+Чтобы не копировать Cookie из DevTools вручную, TrueTrack умеет получать сессионные куки через mTLS с закрытым ключом из TPM-чипа рабочей станции (PKCS#11). Так как стандартные Python-клиенты не подписывают TLS handshake PKCS#11-ключом напрямую, встроенный модуль `backend/truetrack/auth_mtls.py` поднимает локальный TCP-туннель на `127.0.0.1:<случайный порт>` и на каждое соединение запускает `openssl s_client` (OpenSSL 3 + `pkcs11-provider`) с `-cert <PEM>` и `-key "<PKCS11 URI>"`, перекачивая байты маленькими кусками (`4 KiB`).
+
+Настройки задаются в `~/.truetrack/.env` (или переменных окружения, которые приоритетнее файла) и перечитываются при каждом запросе; в базу и журнал ни ключи, ни куки, ни `code=` не попадают:
+
+```
+# Вариант 1: встроенный mTLS-туннель (OpenSSL 3 + pkcs11-provider + TPM)
+TRUETRACK_AUTH_MODE=app                     # app (OIDC до СберТрека) или keycloak (остановиться на Keycloak)
+TRUETRACK_AUTH_KEYCLOAK_HOST=<KEYCLOAK_HOST>
+TRUETRACK_AUTH_REALM=<REALM>
+TRUETRACK_AUTH_CLIENT_ID=<CLIENT_ID>
+TRUETRACK_AUTH_REDIRECT_URI=https://<APP_HOST>/.../redirect_uri
+TRUETRACK_AUTH_SCOPES=openid
+TRUETRACK_AUTH_CERT=<CERT_PEM_PATH>
+TRUETRACK_AUTH_KEY_URI=pkcs11:model=<MODEL>;manufacturer=<MANUFACTURER>;serial=<SERIAL>;token=<TOKEN_LABEL>;id=<KEY_ID_HEX>;object=<KEY_LABEL>;type=private
+# Готовый pkcs11.cnf или автогенерация из PKCS11_MODULE + OSSL_MODULES_DIR:
+TRUETRACK_AUTH_PKCS11_CNF=<TEST_DIR>/pkcs11.cnf
+# TRUETRACK_AUTH_PKCS11_MODULE=<PKCS11_MODULE>
+# TRUETRACK_AUTH_OSSL_MODULES_DIR=<OSSL_MODULES_DIR>
+# TRUETRACK_AUTH_APP_START_URL=https://<APP_HOST>/swtr/   # если приложение требует свою state-куку
+# TRUETRACK_AUTH_APP_MTLS=false                           # true, если <APP_HOST> тоже за mTLS WAF
+# TRUETRACK_AUTH_AUTO=true                                # автологин при загрузке и истечении сессии
+
+# Вариант 2: вызов внешнего helper-скрипта (выводит JSON {"cookie_name": "value"})
+# TRUETRACK_AUTH_MODE=helper
+# TRUETRACK_AUTH_HELPER=python3 <TEST_DIR>/auth_cookies.py --mtls --json
+```
+
+Автономный запуск из терминала для проверки (формат вывода совместим с JSON-контрактом helper'а):
+
+```bash
+.venv/bin/python -m truetrack.auth_mtls --keycloak-only --json   # только куки Keycloak (на APP_HOST не уходит)
+.venv/bin/python -m truetrack.auth_mtls --json                   # полный OIDC-флоу до СберТрека
+```
 
 ## Анализ в GigaCode
 

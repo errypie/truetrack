@@ -1,4 +1,5 @@
 """HTTP-клиент СберТрека. Cookie хранится только в памяти процесса."""
+from datetime import datetime, timezone
 import json
 import re
 import ssl
@@ -20,6 +21,11 @@ class TrackerError(Exception):
 
 
 class Unauthorized(TrackerError):
+    pass
+
+
+class SessionExpired(TrackerError):
+    """Редирект на SSO или HTML-страница логина вместо JSON — признак истёкшей сессии."""
     pass
 
 
@@ -63,6 +69,12 @@ def cookie_secrets(cookie: str | None) -> list[str]:
     return pairs + values
 
 
+def cookie_names(cookie: str | None) -> list[str]:
+    if not cookie:
+        return []
+    return [p.split("=", 1)[0].strip() for p in cookie.split(";") if "=" in p]
+
+
 class SberTrackClient:
     def __init__(self, origin: str, tenant: str = "default", *, journal: Journal,
                  ca_file: str | None = None, transport: httpx.BaseTransport | None = None):
@@ -70,12 +82,25 @@ class SberTrackClient:
         self.tenant = tenant.strip() or "default"
         self.journal = journal
         self.cookie: str | None = None
+        self.cookie_source: str | None = None
+        self.cookie_updated_at: str | None = None
         self.ca_file = check_ca_file(ca_file) if ca_file else None
         verify: ssl.SSLContext | bool = ssl.create_default_context(cafile=self.ca_file) if self.ca_file else True
         self._http = httpx.Client(verify=verify, follow_redirects=False, timeout=TIMEOUT, transport=transport)
 
-    def set_cookie(self, value: str) -> None:
+    def set_cookie(self, value: str, *, source: str = "manual", updated_at: str | None = None) -> None:
         self.cookie = normalize_cookie(value)
+        self.cookie_source = source
+        self.cookie_updated_at = updated_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def clear_cookie(self) -> None:
+        self.cookie = None
+        self.cookie_source = None
+        self.cookie_updated_at = None
+
+    @property
+    def cookie_names(self) -> list[str]:
+        return cookie_names(self.cookie)
 
     def unit_url(self, key: str) -> str:
         query = urlencode({"space": key.rsplit("-", 1)[0], "tenant": self.tenant})
@@ -121,12 +146,14 @@ class SberTrackClient:
             self._log_error(label(status, media), media, response)
             if status == 401:
                 raise Unauthorized("СберТрек вернул 401: Cookie устарел. Вставь свежий.")
-            if status == 403 or 300 <= status < 400:
-                raise TrackerError(f"СберТрек вернул HTTP {status}. Проверь сессию и доступ к релизу.")
+            if 300 <= status < 400:
+                raise SessionExpired(f"СберТрек вернул HTTP {status}. Вероятно, сессия истекла — обнови Cookie.")
+            if status == 403:
+                raise TrackerError("СберТрек вернул HTTP 403. Проверь сессию и доступ к релизу.")
             raise TrackerError(f"СберТрек вернул HTTP {status}.")
         if media == "text/html":
             self._log(label(status, media), note="Пришёл HTML вместо JSON. Тело скрыто.", failed=True)
-            raise TrackerError("СберТрек вернул HTML вместо JSON. Вероятно, сессия истекла — обнови Cookie.")
+            raise SessionExpired("СберТрек вернул HTML вместо JSON. Вероятно, сессия истекла — обнови Cookie.")
         try:
             payload = response.json()
         except ValueError:

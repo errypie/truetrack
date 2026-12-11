@@ -28,9 +28,35 @@ export interface Task {
   jiraTexts?: Record<string, string>;
 }
 
+export interface AuthStatus {
+  configured: boolean;
+  ready: boolean;
+  mode: 'app' | 'keycloak' | 'helper';
+  auto: boolean;
+  keycloakHost: string | null;
+  realm: string | null;
+  clientId: string | null;
+  redirectUri: string | null;
+  appStartUrl: string | null;
+  appMtls: boolean;
+  helper: string | null;
+  error: string | null;
+  envFile: string;
+}
+
 export interface Status {
   mode: 'demo' | 'live';
-  tracker: { origin: string; tenant: string; hasCookie: boolean; caFile: string | null; caError: string | null };
+  tracker: {
+    origin: string;
+    tenant: string;
+    hasCookie: boolean;
+    cookieSource: 'manual' | 'mtls' | 'helper' | null;
+    cookieNames: string[];
+    cookieUpdatedAt: string | null;
+    caFile: string | null;
+    caError: string | null;
+  };
+  auth: AuthStatus;
   demoRelease: string | null;
   gigacode: { base: string; hasToken: boolean };
   jira: JiraStatus;
@@ -128,6 +154,8 @@ export const api = {
   useDemo: () => request<Status>('DELETE', '/api/tracker'),
   setCookie: (cookie: string) => request<Status>('PUT', '/api/tracker/cookie', { cookie }),
   clearCookie: () => request<Status>('DELETE', '/api/tracker/cookie'),
+  authTracker: (keycloakOnly?: boolean) =>
+    request<Status>('POST', '/api/tracker/auth', keycloakOnly === undefined ? {} : { keycloakOnly }),
   releases: () => request<Release[]>('GET', '/api/releases'),
   /** source: sbertrack · jira (все серверы) · jira:<сервер>. */
   load: (release: string, refresh: boolean, source = 'sbertrack') =>

@@ -49,6 +49,7 @@ export function ReleaseScreen({ release }: { release: string }) {
       await client.invalidateQueries({ queryKey: ['releases'] });
       set({ s: id });
     },
+    onSettled: () => { void client.invalidateQueries({ queryKey: ['status'] }); },
   });
 
   if (releases.isError) return <ErrorCard error={releases.error} retry={() => void releases.refetch()} />;

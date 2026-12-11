@@ -70,6 +70,85 @@ function GigaCodeForm({ status }: { status: Status }) {
   );
 }
 
+const AUTH_TEMPLATE = `# Вариант 1: встроенный mTLS-туннель (OpenSSL 3 + pkcs11-provider + TPM)
+TRUETRACK_AUTH_MODE=app                     # app (OIDC до СберТрека) или keycloak (остановиться на Keycloak)
+TRUETRACK_AUTH_KEYCLOAK_HOST=<KEYCLOAK_HOST>
+TRUETRACK_AUTH_REALM=<REALM>
+TRUETRACK_AUTH_CLIENT_ID=<CLIENT_ID>
+TRUETRACK_AUTH_REDIRECT_URI=https://<APP_HOST>/.../redirect_uri
+TRUETRACK_AUTH_SCOPES=openid
+TRUETRACK_AUTH_CERT=<CERT_PEM_PATH>
+TRUETRACK_AUTH_KEY_URI=pkcs11:model=<MODEL>;manufacturer=<MANUFACTURER>;serial=<SERIAL>;token=<TOKEN_LABEL>;id=<KEY_ID_HEX>;object=<KEY_LABEL>;type=private
+# Либо готовый pkcs11.cnf, либо путь к PKCS#11-библиотеке и ossl-modules:
+TRUETRACK_AUTH_PKCS11_CNF=<TEST_DIR>/pkcs11.cnf
+# TRUETRACK_AUTH_PKCS11_MODULE=<PKCS11_MODULE>
+# TRUETRACK_AUTH_OSSL_MODULES_DIR=<OSSL_MODULES_DIR>
+# TRUETRACK_AUTH_APP_START_URL=https://<APP_HOST>/swtr/   # если приложению нужна своя state-кука
+# TRUETRACK_AUTH_APP_MTLS=false                           # true, если <APP_HOST> тоже требует mTLS
+# TRUETRACK_AUTH_AUTO=true                                # автологин при загрузке и истечении сессии
+
+# Вариант 2: вызов внешнего helper-скрипта (выводит JSON {"cookie_name": "value"})
+# TRUETRACK_AUTH_MODE=helper
+# TRUETRACK_AUTH_HELPER=python3 <TEST_DIR>/auth_cookies.py --mtls --json`;
+
+const AUTH_MODE_LABEL: Record<string, string> = {
+  app: 'TPM / mTLS → Keycloak → СберТрек (OIDC)',
+  keycloak: 'TPM / mTLS → только Keycloak',
+  helper: 'Внешний helper (subprocess)',
+};
+
+function AuthForm({ status }: { status: Status }) {
+  const a = status.auth;
+  const login = useStatusMutation(() => api.authTracker());
+  const live = status.mode === 'live';
+  return (
+    <Section title="Авторизация СберТрека (TPM / mTLS)" sub={<>
+      Автоматическое получение сессионных Cookie через mTLS с ключом из TPM (OpenSSL 3 + <code className="font-mono">pkcs11-provider</code>) или внешний helper.
+      Параметры задаются в <code className="mx-1 font-mono text-text">{a.envFile}</code> — ключи и Cookie не попадают ни в базу, ни в репозиторий. Конфиг перечитывается при каждом запросе.
+    </>}>
+      {a.configured ? (
+        <div className="rounded-2xl bg-bg/60 p-4 text-sm">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="font-medium">{AUTH_MODE_LABEL[a.mode] ?? a.mode}</span>
+            {a.keycloakHost && <span className="font-mono text-[13px] text-fill">{a.keycloakHost}{a.realm ? ` · ${a.realm}` : ''}</span>}
+            {a.helper && <span className="font-mono text-[13px] text-fill">{a.helper}</span>}
+            <span className={cx('ml-auto text-[13px]', a.error ? 'text-late' : a.ready ? 'text-accent' : 'text-muted')}>
+              {a.error ? 'Ошибка в конфиге' : a.auto ? 'Готово · автологин включён' : 'Готово · вход по кнопке'}
+            </span>
+          </div>
+          {a.clientId && (
+            <p className="mt-1 text-[13px] text-muted">
+              client_id: <code className="font-mono">{a.clientId}</code>
+              {a.appStartUrl && <> · старт: <code className="font-mono">{a.appStartUrl}</code></>}
+              {a.appMtls && ' · mTLS на домене приложения'}
+            </p>
+          )}
+          {a.error && <p className="mt-1 text-[13px] text-late">{a.error}</p>}
+        </div>
+      ) : (
+        <p className="text-sm text-muted">mTLS-авторизация в конфиге не задана — используется ручная вставка Cookie.</p>
+      )}
+      {a.ready && live && (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button kind="plain" onClick={() => login.mutate(undefined)} busy={login.isPending}>
+            {a.mode === 'helper' ? 'Проверить helper и обновить Cookie' : 'Войти через TPM (mTLS)'}
+          </Button>
+        </div>
+      )}
+      {login.isError && <div className="mt-3"><Notice>{errorText(login.error)}</Notice></div>}
+      <details className="mt-4 text-sm">
+        <summary className="cursor-pointer text-fill hover:text-text">Шаблон конфига для TPM / mTLS и helper</summary>
+        <pre className="mt-2 overflow-x-auto rounded-[12px] bg-bg/60 p-3 font-mono text-[13px] text-fill">{AUTH_TEMPLATE}</pre>
+        <ul className="mt-2 list-disc space-y-1 pl-5 text-muted">
+          <li>Автономный тест из терминала: <code className="font-mono">python -m truetrack.auth_mtls --keycloak-only --json</code>.</li>
+          <li>В <code className="font-mono">openssl s_client</code> всегда передаются и <code className="font-mono">-cert</code> (PEM), и <code className="font-mono">-key</code> (PKCS#11 URI).</li>
+          <li>Переменные окружения с теми же именами важнее файла <code className="font-mono">.env</code>.</li>
+        </ul>
+      </details>
+    </Section>
+  );
+}
+
 const JIRA_TEMPLATE = `# Первая Jira
 TRUETRACK_JIRA_NAME=Jira
 TRUETRACK_JIRA_URL=https://jira.example
@@ -198,6 +277,7 @@ export function SettingsScreen() {
           <div className="grid max-w-4xl gap-3">
             <TrackerForm key={`${s.tracker.origin}|${s.tracker.caFile ?? ""}`} status={s} />
             <CookieCard status={s} compact />
+            <AuthForm status={s} />
             <GigaCodeForm status={s} />
             <Prompts />
             <JiraForm status={s} />
