@@ -8,6 +8,7 @@ trap 'status=$?; printf "Ошибка: install.sh, строка %s, код %s\n"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 UNIT_DIR="$CONFIG_DIR/systemd/user"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/eva-logs"
 DEFAULT_PORT=5050
 DEFAULT_GIT_BASE="https://github.com/errypie"
 
@@ -233,9 +234,24 @@ ENV
     )
 }
 
+systemd_log_mode() {
+    local ver
+    ver=$(systemctl --version 2>/dev/null | head -n 1 | sed -n 's/^systemd \([0-9][0-9]*\).*/\1/p')
+    if [ -n "$ver" ] && [ "$ver" -lt 240 ]; then
+        printf 'file'
+    else
+        printf 'append'
+    fi
+}
+
 write_unit() {
     local python=$1 tt_dir=$2 port=$3
+    local log_mode log_file
     mkdir -p "$UNIT_DIR" || die "нет прав на $UNIT_DIR: systemd --user читает сервисы только оттуда"
+    mkdir -p "$LOG_DIR"
+    chmod 700 "$LOG_DIR"
+    log_mode=$(systemd_log_mode)
+    log_file="$LOG_DIR/truetrack.log"
 
     cat > "$UNIT_DIR/truetrack.service" <<EOF
 [Unit]
@@ -247,6 +263,8 @@ EnvironmentFile=$ENV_DIR/install.env
 EnvironmentFile=-$ENV_DIR/local.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=$(unit_quote "$python") -m truetrack --port $port
+StandardOutput=$log_mode:$log_file
+StandardError=$log_mode:$log_file
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
