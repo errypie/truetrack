@@ -9,6 +9,18 @@
 
 ## Запуск
 
+### Установка на Linux как `systemd --user` сервис (без root)
+
+```bash
+./install.sh              # ставит в текущую папку (порт 5050), собирает web/dist и включает автозапуск
+./install.sh --update     # git pull, обновление зависимостей и пересборка web/dist
+./install.sh --uninstall  # удалить сервис (код и ~/.truetrack остаются)
+```
+
+Журнал: `journalctl --user -u truetrack -f`, статус: `systemctl --user status truetrack`.
+
+### Ручной запуск
+
 ```bash
 cd web && npm ci && npm run build && cd ..
 cd backend
