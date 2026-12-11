@@ -26,8 +26,8 @@ usage() {
   --python BIN        путь к Python 3.11+ (по умолчанию ищется автоматически)
   --pip-index URL     внутреннее зеркало пакетов pip
   --npm-registry URL  внутреннее зеркало пакетов npm
-  --rebuild-web       принудительно пересобрать фронтенд (web/dist)
-  --update            обновить репозиторий, зависимости Python и пересобрать UI
+  --rebuild-web       принудительно пересобрать фронтенд (web/dist) через npm
+  --update            обновить репозиторий и зависимости Python (фронт берётся готовый из web/dist)
   --uninstall         остановить и удалить сервис, код и база (~/.truetrack) остаются
   -h, --help          эта справка
 EOF
@@ -192,8 +192,8 @@ make_venv() {
 
 build_web() {
     local web_dir=$1
-    if [ -f "$web_dir/dist/index.html" ] && [ "$UPDATE" != 1 ] && [ "$REBUILD_WEB" != 1 ]; then
-        echo "Фронтенд уже собран: $web_dir/dist"
+    if [ -f "$web_dir/dist/index.html" ] && [ "$REBUILD_WEB" != 1 ]; then
+        echo "Использую заранее собранный фронтенд: $web_dir/dist (npm не требуется)"
         return 0
     fi
     command -v npm >/dev/null || die "нужен Node.js / npm для сборки фронтенда truetrack (web/dist)"

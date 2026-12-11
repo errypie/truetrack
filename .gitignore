@@ -7,4 +7,3 @@ node_modules/
 .env.*
 .DS_Store
 .pytest_cache/
-web/dist/
